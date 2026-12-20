@@ -79,7 +79,7 @@ sandbox). Reference configs are shipped for Claude Code (`.mcp.json`) and Codex
 |---|---|---|---|
 | E6 | Work intake from ROADMAP and issues (already planned) | `octocrab` or `gh api` | nothing |
 | E7 | Canvas adapter: a `stack` node kind that opens Canvas, captures the generated files from the Canvas panel and splits them for the gates | existing capture path, selector registry, tree-sitter gates | M15 (INFRA-001) |
-| E8 | Cockpit MCP server with the contract above | `rmcp` 3.16 (Apache-2.0) | nothing, verifiable here |
+| E8 | Cockpit MCP server with the contract above (done: [MCP.md](MCP.md)) | `rmcp` 3.16 (Apache-2.0) | nothing, verifiable here |
 | E9 | Supervisor loop: reference configs, findings to intake, sealed tests excluded from packs | `@playwright/mcp`, Claude Code, Codex CLI, `@openai/agents` | E6, E8 |
 | E10 | Runtime observability fed into heal packs and telemetry | `tracing-opentelemetry`, `opentelemetry`, `lighthouse`, `pixelmatch` / `image-compare`, `xcap` (M17) | M17 |
 | E11 | Cost router: tab first, local tier second, frontier API only after repeated failures, quota-aware | E5 adapter, TELEMETRY, M18 | E5, M18 |

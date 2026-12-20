@@ -1,0 +1,28 @@
+[package]
+name = "dagi-mcp"
+description = "E8 cockpit MCP server for GOOGLE-DAGI: read the run, file findings, sealed tests and instruction proposals over stdio."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "dagi-mcp"
+path = "src/main.rs"
+
+[dependencies]
+dagi-core = { path = "../dagi-core" }
+# Default features off: they pull in chrono (RUSTSEC-2026-0543); the workspace uses jiff.
+rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "transport-io"] }
+jiff = "1.1"
+tokio = { version = "1.44", features = ["rt", "macros", "io-std"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+soft-canonicalize = { version = "0.5", features = ["anchored", "dunce"] }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+
+[lints]
+workspace = true

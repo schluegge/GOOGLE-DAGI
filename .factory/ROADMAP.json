@@ -120,13 +120,15 @@
     },
     {
       "id": "E8-cockpit-mcp-server",
-      "status": "planned",
+      "status": "done",
       "depends_on": [],
-      "summary": "Stdio MCP server in the cockpit: read tools (dag_status, node_get, journal_tail, lessons_get, telemetry_query, artifact_path) and write tools limited to file_finding, add_sealed_test and propose_instruction. No tool writes product files or touches gates.",
+      "summary": "Stdio MCP server (crates/dagi-mcp, rmcp 3.16): `dagi-cockpit --mcp [workspace]` or `dagi-mcp [workspace]`. Read tools dag_status, node_get, journal_tail, lessons_get, telemetry_query, artifact_path open the journal read-only; write tools are limited to file_finding (.factory/FINDINGS.jsonl, the E6 intake shape, evidence through the attachment store and only from the workspace or --evidence-dir), add_sealed_test (.factory/sealed/, canonical-path clamped) and propose_instruction (.factory/INSTRUCTION_PROPOSALS.jsonl). No tool writes product files or touches gates. Verified with the official MCP TypeScript SDK client.",
       "reuse": [
         "rmcp 3.16.0 (Apache-2.0, MSRV 1.88)"
       ],
-      "acceptance": []
+      "acceptance": [
+        "mcp-server.feature"
+      ]
     },
     {
       "id": "E9-supervisor-loop",

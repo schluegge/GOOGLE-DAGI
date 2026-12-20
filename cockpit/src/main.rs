@@ -3161,6 +3161,7 @@ impl Render for CockpitView {
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let is_mcp = raw_args.iter().any(|a| a == "--mcp");
     let is_native_host = raw_args.iter().any(|a| a == "--native-host")
         || raw_args
             .iter()
@@ -3206,6 +3207,18 @@ fn main() {
     // pure stdio <-> TCP duplex proxy into the standalone GPUI Cockpit window.
     if is_native_host {
         run_headless_native_host_proxy(&ws, bridge_port);
+        return;
+    }
+
+    // E8: a supervisor launched us as its MCP server. Stdout belongs to the protocol, and the
+    // hub token, journal and window stay with the running cockpit, so branch before any of them.
+    if is_mcp {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let (mcp_ws, evidence_dirs) = dagi_mcp::parse_args(&args);
+        if let Err(e) = dagi_mcp::run_stdio(&mcp_ws, &evidence_dirs) {
+            eprintln!("dagi-cockpit --mcp: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 

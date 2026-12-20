@@ -44,6 +44,7 @@ DF_FRAMES=/tmp/frames.json node --test tests/js/background.test.mjs
 cargo build -q --locked -p dagi-api --example api_dispatch
 DF_API_DISPATCH=target/debug/examples/api_dispatch node --test tests/js/api-adapter.test.mjs
 node --test tests/js/cdp_shim.test.mjs
+node --test tests/js/triage-report.test.mjs
 cargo build -q --locked -p dagi-mcp
 (cd tests/js && npm ci)
 DF_MCP_BIN=target/debug/dagi-mcp node --test tests/js/mcp-server.test.mjs

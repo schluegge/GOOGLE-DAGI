@@ -56,6 +56,7 @@ jobs:
       - run: node tools/ci/check-consistency.mjs "$RUNNER_TEMP/defaults.json"
       - run: DF_FRAMES="$RUNNER_TEMP/frames.json" node --test tests/js/background.test.mjs
       - run: node --test tests/js/cdp_shim.test.mjs
+      - run: node --test tests/js/triage-report.test.mjs
       - name: API adapter end to end (recorded-response mock servers, no key)
         run: |
           cargo build -q --locked -p dagi-api --example api_dispatch

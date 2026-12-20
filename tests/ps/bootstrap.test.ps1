@@ -381,6 +381,25 @@ try {
     Assert-True ($InstallerText -match "\`$CockpitExe = \`$Current\['exe'\]") 'native host and launch use the promoted build'
     Assert-True ($InstallerText -match 'failed_build_sha256') 'sources that already failed are not rebuilt on every launch'
 
+    # Error reports: the launcher spools a raw report the Rust reporter can read (docs/ERROR_REPORTS.md).
+    $SpoolRoot = Join-Path $Tmp 'spool-factory'
+    $Spooled = Save-ErrorReport -FactoryDir $SpoolRoot -Step 'build dagi-cockpit' -Message "boom`nline 2" -Log 'tail' -Commit 'abc1234' -Versions ([ordered]@{ pwsh = '7.5.4' })
+    Assert-True ((Split-Path -Path (Split-Path -Path $Spooled -Parent) -Leaf) -eq 'error_reports') 'report is spooled under error_reports'
+    Assert-True ((Split-Path -Path $Spooled -Leaf) -match '^\d{12}-launcher-[0-9a-f]{8}\.json$') 'spool file name starts with the zero-padded time'
+    $SpoolBytes = [IO.File]::ReadAllBytes($Spooled)
+    Assert-True (-not ($SpoolBytes.Length -ge 3 -and $SpoolBytes[0] -eq 0xEF -and $SpoolBytes[1] -eq 0xBB)) 'spooled report has no BOM'
+    $SpoolJson = [Text.Encoding]::UTF8.GetString($SpoolBytes) | ConvertFrom-Json -AsHashtable
+    Assert-True ($SpoolJson['source'] -eq 'launcher' -and $SpoolJson['step'] -eq 'build dagi-cockpit' -and $SpoolJson['error'] -eq "boom`nline 2") 'spooled report keeps source, step and error'
+    Assert-True ($SpoolJson['versions']['pwsh'] -eq '7.5.4' -and $SpoolJson['commit'] -eq 'abc1234' -and $SpoolJson['at'] -gt 1700000000 -and $SpoolJson['os']) 'spooled report has versions, commit, time and OS'
+    Assert-True ($null -eq (Find-ErrorReporter -TargetDir (Join-Path $Tmp 'no-target') -NoBuild)) 'no reporter is found where none was built'
+    $FakeTarget = Join-Path $Tmp 'fake-target'
+    $FakeExe = Join-Path (Join-Path $FakeTarget 'release') $(if ($IsWindows) { 'dagi-report.exe' } else { 'dagi-report' })
+    Write-Utf8LfText -Path $FakeExe -Content 'x'
+    $Found = Find-ErrorReporter -TargetDir $FakeTarget -NoBuild
+    Assert-True ($Found -and $Found['File'] -eq $FakeExe -and @($Found['Prefix']).Count -eq 0) 'a built dagi-report is preferred'
+    Assert-True ((Get-ErrorSpoolDir -FactoryDir 'X:\ws\.factory') -eq 'X:\ws\.factory') 'the workspace .factory is the spool once known'
+    Assert-True ((Get-ErrorSpoolDir) -match 'GOOGLE-DAGI.\.factory$') 'before the workspace exists, reports wait in a per-user .factory'
+
     # Drive probing never throws and returns plain paths.
     $Drives = @(Get-FixedDataDrive -MinFree 1)
     Assert-True (@($Drives | Where-Object { $_ -isnot [string] }).Count -eq 0) 'fixed-drive probe returns strings'

@@ -38,13 +38,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOC
 ## Quick start (Windows 10/11, PowerShell 7, Chrome)
 
 `bootstrap/Get-GoogleDagi.ps1` is the only file you need. It installs git if it's missing,
-clones this repository (the first time, a private repo opens a GitHub sign-in in your browser),
-and runs the installer. Copy the script's contents to your clipboard, then in **PowerShell 7**
-run:
+clones this public repository (no GitHub account or sign-in needed) and runs the installer.
+In any PowerShell window, run this one line. It downloads the script to your user folder and
+starts it with PowerShell 7:
 
 ```powershell
-Get-Clipboard -Raw | Set-Content -Path "$env:USERPROFILE\Get-GoogleDagi.ps1" -Encoding UTF8; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Get-GoogleDagi.ps1"
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/schluegge/GOOGLE-DAGI/main/bootstrap/Get-GoogleDagi.ps1' -OutFile "$env:USERPROFILE\Get-GoogleDagi.ps1"; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Get-GoogleDagi.ps1"
 ```
+
+Offline or behind a proxy that blocks the download? Copy the script's contents to your clipboard
+and run `Get-Clipboard -Raw | Set-Content -Path "$env:USERPROFILE\Get-GoogleDagi.ps1" -Encoding UTF8; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Get-GoogleDagi.ps1"` instead.
 
 If `pwsh` is not recognised, install PowerShell 7 first, in any PowerShell window:
 

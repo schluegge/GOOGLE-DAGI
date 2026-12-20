@@ -88,7 +88,9 @@ try {
     if ($ForceRebuild) { $Forward += '-ForceRebuild' }
     if ($NoLaunch) { $Forward += '-NoLaunch' }
     # A child pwsh keeps the installer's own error handling and exit code intact.
-    & (Join-Path $PSHOME 'pwsh') @Forward
+    $Pwsh = [Environment]::ProcessPath
+    if (-not $Pwsh -or [IO.Path]::GetFileNameWithoutExtension($Pwsh) -ne 'pwsh') { $Pwsh = Join-Path $PSHOME 'pwsh.exe' }
+    & $Pwsh @Forward
     # Pasted into a console, 'exit' would close the window: only a script file exits.
     if ($PSCommandPath) { exit $LASTEXITCODE }
 } catch {

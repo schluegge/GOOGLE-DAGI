@@ -14,6 +14,9 @@
     6. Launches the cockpit for the chosen workspace.
     On failure: writes .factory/last_bootstrap_error.txt, copies a compact diagnostic to the clipboard,
     and posts it to http://127.0.0.1:9420/outbox when that local listener is running.
+    Run from anywhere else (a copy saved outside the clone, or pasted into a console) it first
+    installs git if needed, clones or updates the repository in
+    <drive>:\DarkFactoryBuild\src\GOOGLE-DAGI and hands over to that clone's installer.
 .EXAMPLE
     pwsh -NoProfile -ExecutionPolicy Bypass -File .\bootstrap\Install-GoogleDagi.ps1 -Workspace E:\projects\demo
 #>
@@ -25,7 +28,8 @@ param(
     [switch]$DisableShadowGit,
     [switch]$ForceRebuild,
     [switch]$NoLaunch,
-    [string]$RepoRoot = ''
+    [string]$RepoRoot = '',
+    [string]$RepoUrl = 'https://github.com/schluegge/GOOGLE-DAGI.git'
 )
 
 Set-StrictMode -Version Latest
@@ -153,6 +157,69 @@ function Find-RepoRoot {
         if (Test-RepoRoot -Path $Candidate) { return $Candidate }
     }
     return ''
+}
+
+function Get-PwshPath {
+    # The running pwsh executable; a bare "$PSHOME\pwsh" relies on extension guessing on Windows.
+    $Self = [Environment]::ProcessPath
+    if ($Self -and [IO.Path]::GetFileNameWithoutExtension($Self) -eq 'pwsh') { return $Self }
+    return Join-Path $PSHOME ($(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' }))
+}
+
+function Get-DefaultSourceDir {
+    # Never <drive>:\DarkFactoryBuild\google-dagi: Windows paths ignore case and that is the build root.
+    $Base = @(Get-FixedDataDrive) | Select-Object -First 1
+    if (-not $Base) {
+        if (-not $env:LOCALAPPDATA) { throw 'No fixed data drive with more than 5 GB free, and LOCALAPPDATA is not set.' }
+        $Base = $env:LOCALAPPDATA
+    }
+    return Join-Path $Base 'DarkFactoryBuild\src\GOOGLE-DAGI'
+}
+
+function Initialize-GitTool {
+    if (Get-Command 'git' -ErrorAction SilentlyContinue) { return }
+    if (-not (Get-Command 'winget' -ErrorAction SilentlyContinue)) {
+        throw 'git is missing and winget is unavailable. Install Git for Windows from https://git-scm.com/download/win and rerun.'
+    }
+    Write-Host '[setup] Installing Git for Windows via winget...' -ForegroundColor Yellow
+    & winget install --id Git.Git -e --silent --accept-package-agreements --accept-source-agreements
+    $WingetCode = $LASTEXITCODE
+    $GitCmd = Join-Path "$env:ProgramFiles" 'Git\cmd'
+    if (Test-Path -LiteralPath (Join-Path $GitCmd 'git.exe')) { $env:PATH = "$GitCmd;$env:PATH" }
+    if (-not (Get-Command 'git' -ErrorAction SilentlyContinue)) {
+        throw "Git is still not available after winget (exit $WingetCode). Install it from https://git-scm.com/download/win and rerun."
+    }
+}
+
+function Sync-SourceClone {
+    # Returns the path of an up-to-date clone: an existing one (fast-forwarded when possible) or a
+    # fresh clone. Git output goes to the console only, never into the return value.
+    param(
+        [Parameter(Mandatory)][string]$RepoUrl,
+        [string]$SourceDir = ''
+    )
+    Initialize-GitTool
+    if ([string]::IsNullOrWhiteSpace($SourceDir)) { $SourceDir = Find-RepoRoot }
+    if ([string]::IsNullOrWhiteSpace($SourceDir)) { $SourceDir = Get-DefaultSourceDir }
+    if (Test-Path -LiteralPath (Join-Path $SourceDir '.git')) {
+        Write-Host "[source] Updating $SourceDir" -ForegroundColor Cyan
+        try {
+            $null = Invoke-NativeChecked -FilePath 'git' -Arguments @('-C', $SourceDir, 'pull', '--ff-only') -WorkingDirectory $SourceDir
+        } catch {
+            Write-Warning "Could not fast-forward $SourceDir; continuing with its current files. $($_.Exception.Message)"
+        }
+    } else {
+        if ((Test-Path -LiteralPath $SourceDir) -and @(Get-ChildItem -LiteralPath $SourceDir -Force).Count -gt 0) {
+            throw "$SourceDir exists, is not empty and is not a git clone. Move it away and rerun."
+        }
+        $Parent = Split-Path -Path $SourceDir -Parent
+        if (-not (Test-Path -LiteralPath $Parent)) { New-Item -ItemType Directory -Path $Parent -Force | Out-Null }
+        Write-Host "[source] Cloning $RepoUrl into $SourceDir" -ForegroundColor Cyan
+        Write-Host '         A private repository opens a GitHub sign-in window the first time.' -ForegroundColor Cyan
+        $null = Invoke-NativeChecked -FilePath 'git' -Arguments @('clone', $RepoUrl, $SourceDir) -WorkingDirectory $Parent
+    }
+    if (-not (Test-RepoRoot -Path $SourceDir)) { throw "$SourceDir does not contain the GOOGLE-DAGI files after clone or update." }
+    return (Resolve-Path -LiteralPath $SourceDir).Path
 }
 
 function Get-VsWherePath {
@@ -353,9 +420,27 @@ try {
     if (-not $IsWindows) { throw 'This installer targets Windows (Chrome Native Messaging registration uses HKCU).' }
 
     $script:Step = 'locate repository'
-    if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Find-RepoRoot }
+    if ([string]::IsNullOrWhiteSpace($RepoRoot) -and $PSScriptRoot) {
+        $OwnRepo = Split-Path -Path $PSScriptRoot -Parent
+        if (Test-RepoRoot -Path $OwnRepo) { $RepoRoot = $OwnRepo }
+    }
     if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
-        throw 'Could not find the GOOGLE-DAGI repository. Run Get-GoogleDagi.ps1 (it clones the repository and passes its location), or run this installer as a file from the clone: pwsh -NoProfile -ExecutionPolicy Bypass -File <clone>\bootstrap\Install-GoogleDagi.ps1'
+        # Not running from inside a clone (pasted into a console, or a copy saved elsewhere): get or
+        # update the clone, then hand over to the clone's own installer so the newest code runs.
+        $script:Step = 'get source'
+        $Source = Sync-SourceClone -RepoUrl $RepoUrl
+        $Forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Source 'bootstrap\Install-GoogleDagi.ps1'),
+            '-RepoRoot', $Source, '-WorkerTabs', "$WorkerTabs", '-BridgePort', "$BridgePort")
+        if ($Workspace) { $Forward += @('-Workspace', $Workspace) }
+        if ($DisableShadowGit) { $Forward += '-DisableShadowGit' }
+        if ($ForceRebuild) { $Forward += '-ForceRebuild' }
+        if ($NoLaunch) { $Forward += '-NoLaunch' }
+        Write-Host "[source] Running the installer from $Source" -ForegroundColor Cyan
+        & (Get-PwshPath) @Forward
+        $ChildCode = $LASTEXITCODE
+        if ($PSCommandPath) { exit $ChildCode }
+        $global:LASTEXITCODE = $ChildCode
+        return
     }
     $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
     Write-Host "[0/5] Repository: $RepoRoot" -ForegroundColor Cyan

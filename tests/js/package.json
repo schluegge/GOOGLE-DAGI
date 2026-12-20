@@ -9,6 +9,6 @@
     "test:browser": "node --test content.playwright.test.mjs"
   },
   "devDependencies": {
-    "playwright": "1.63.0"
+    "playwright": "1.66.0"
   }
 }

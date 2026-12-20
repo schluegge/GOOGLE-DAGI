@@ -924,4 +924,16 @@ mod tests {
         assert!(load_roadmap(&ws).is_err());
         fs::remove_dir_all(ws).ok();
     }
+
+    #[test]
+    fn unreadable_files_are_errors_not_empty_sources() {
+        let ws = tmp_ws("unreadable");
+        for name in [INTAKE_FILE, ROADMAP_FILE, FINDINGS_FILE] {
+            fs::create_dir_all(ws.join(".factory").join(name)).unwrap();
+        }
+        assert!(Intake::load(&ws).is_err());
+        assert!(load_roadmap(&ws).is_err());
+        assert!(load_findings(&ws).is_err());
+        fs::remove_dir_all(ws).ok();
+    }
 }

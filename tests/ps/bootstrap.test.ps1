@@ -29,7 +29,7 @@ function Import-ScriptFunctions {
 }
 
 Import-ScriptFunctions -Path $Installer
-$RequiredRepoFiles = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension\manifest.json', 'extension\background.js', 'extension\content.js')
+$RequiredRepoFiles = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension\manifest.json', 'extension\background.js', 'extension\content.js', 'extension\cdp_shim.js')
 Import-ScriptFunctions -Path $Getter
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $Pwsh = Join-Path $PSHOME 'pwsh'
@@ -127,6 +127,9 @@ try {
         New-Item -ItemType Directory -Path $ChromeDir -Force | Out-Null
         [IO.File]::WriteAllText((Join-Path $ChromeDir 'chrome.exe'), '', $Utf8NoBom)
         Assert-True (Test-ChromeInstalled) 'per-user Chrome detected'
+        Assert-True ((Get-ChromeExePath) -eq (Join-Path $ChromeDir 'chrome.exe')) 'Chrome path is returned'
+        # An empty placeholder exe has no version resource: the version reads as unknown.
+        Assert-True ((Get-ChromeMajorVersion -ExePath (Get-ChromeExePath)) -eq 0) 'unreadable Chrome version is 0'
     } finally {
         $env:LOCALAPPDATA = $SavedLocal
         $env:ProgramFiles = $SavedPf
@@ -184,7 +187,7 @@ try {
         $env:LOCALAPPDATA = Join-Path $Tmp 'local-clone'
         Assert-True ((Find-RepoRoot) -eq '') 'no repository anywhere gives an empty result'
         $Clone = Join-Path $env:LOCALAPPDATA 'DarkFactoryBuild/src/GOOGLE-DAGI'
-        foreach ($Rel in @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension/manifest.json', 'extension/background.js', 'extension/content.js')) {
+        foreach ($Rel in @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension/manifest.json', 'extension/background.js', 'extension/content.js', 'extension/cdp_shim.js')) {
             $F = Join-Path $Clone $Rel
             New-Item -ItemType Directory -Path (Split-Path -Path $F -Parent) -Force | Out-Null
             [IO.File]::WriteAllText($F, '', $Utf8NoBom)
@@ -232,6 +235,30 @@ try {
         try { $null = Sync-SourceClone -RepoUrl $Bare -SourceDir $Squatter 6>$null } catch { $Threw = $_.Exception.Message -match 'not empty' }
         Assert-True $Threw 'a non-empty folder that is not a clone is never overwritten'
     }
+
+    # E3: Chrome 144+ can be attached to; older or unknown versions get the extension fallback.
+    Assert-True ((ConvertTo-ChromeMajor -Version '146.0.7680.31') -eq 146) 'Chrome major from a full version'
+    Assert-True ((ConvertTo-ChromeMajor -Version '144') -eq 144) 'Chrome major from a bare number'
+    Assert-True ((ConvertTo-ChromeMajor -Version '') -eq 0) 'empty Chrome version is 0'
+    Assert-True ((ConvertTo-ChromeMajor -Version 'beta') -eq 0) 'garbage Chrome version is 0'
+    Assert-True ((Get-ChromeMajorVersion -ExePath '') -eq 0) 'no Chrome path is version 0'
+    Assert-True ((Get-ChromeMajorVersion -ExePath (Join-Path $Tmp 'missing.exe')) -eq 0) 'missing Chrome is version 0'
+    $Advice = Get-ChromeAttachAdvice -Major 146
+    Assert-True ($Advice -match 'chrome://inspect/#remote-debugging' -and $Advice -match 'Allow') 'Chrome 146 gets the one-time attach step'
+    Assert-True ((Get-ChromeAttachAdvice -Major 143) -match 'too old' ) 'Chrome 143 is too old to attach'
+    Assert-True ((Get-ChromeAttachAdvice -Major 0) -match 'not found') 'missing Chrome is reported'
+
+    # The cockpit command line: positional arguments, then the optional Chrome folder.
+    $CockpitArgs = Get-CockpitArgumentList -Workspace 'D:\ws one' -GitMode 'use-git' -WorkerTabs 4 -BridgePort 49300
+    Assert-True ($CockpitArgs.Count -eq 4 -and $CockpitArgs[0] -eq '"D:\ws one"' -and $CockpitArgs[3] -eq '49300') 'cockpit arguments without a Chrome folder'
+    $CockpitArgs = Get-CockpitArgumentList -Workspace 'D:\ws' -GitMode 'no-git' -ChromeUserDataDir 'C:\Users\u\AppData\Local\Google\Chrome\User Data\'
+    Assert-True ($CockpitArgs.Count -eq 5) 'Chrome folder is forwarded'
+    Assert-True ($CockpitArgs[4] -eq '"--chrome-user-data-dir=C:\Users\u\AppData\Local\Google\Chrome\User Data"') "Chrome folder is quoted without a trailing backslash ($($CockpitArgs[4]))"
+
+    # The cockpit embeds these files, so the build hash and the repo check must cover them.
+    $InstallerText = Get-Content -LiteralPath $Installer -Raw
+    Assert-True ($InstallerText -match "'content\.js', 'cdp_shim\.js'") 'build hash covers the embedded page scripts'
+    Assert-True ($InstallerText -match "'extension\\cdp_shim\.js'") 'repo check requires cdp_shim.js'
 
     # Drive probing never throws and returns plain paths.
     $Drives = @(Get-FixedDataDrive -MinFree 1)

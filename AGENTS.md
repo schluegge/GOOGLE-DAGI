@@ -16,6 +16,7 @@ gates, the holdout scenarios and the reviewer verdict.
 |---|---|
 | `crates/dagi-core/` | Deterministic core: wire framing, attachment store, context/heal packs, notebooks, selector registry, lessons, recon, telemetry. No UI, no I/O beyond `.factory/`. |
 | `crates/dagi-api/` | E5 transport: Anthropic Messages (official `anthropic` SDK) and OpenAI-compatible endpoints behind one blocking port; `mock` feature for tests. |
+| `crates/dagi-mcp/` | E8 MCP server (`rmcp`, stdio): read tools over the journal and `.factory/`, write tools limited to findings, sealed tests and instruction proposals. `dagi-cockpit --mcp` runs it. |
 | `cockpit/` | GPUI desktop app (`dagi-cockpit`): scheduler, SQLite journal, IPC hub on `127.0.0.1`, native-messaging proxy. |
 | `extension/` | MV3 extension: `background.js` (frame reassembly, routing) and `content.js` (DOM automation). |
 | `bootstrap/` | Windows: `Get-GoogleDagi.ps1` (git + clone/update, then installs) and `Install-GoogleDagi.ps1` (toolchain, hash-gated build, extension identity, native host registration). |
@@ -41,6 +42,9 @@ node tools/ci/check-consistency.mjs /tmp/defaults.json
 DF_FRAMES=/tmp/frames.json node --test tests/js/background.test.mjs
 cargo build -q --locked -p dagi-api --example api_dispatch
 DF_API_DISPATCH=target/debug/examples/api_dispatch node --test tests/js/api-adapter.test.mjs
+cargo build -q --locked -p dagi-mcp
+(cd tests/js && npm ci)
+DF_MCP_BIN=target/debug/dagi-mcp node --test tests/js/mcp-server.test.mjs
 ```
 
 ```bash

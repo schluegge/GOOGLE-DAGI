@@ -20,6 +20,8 @@ use dagi_core::compute::{
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
+pub mod github;
+
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 

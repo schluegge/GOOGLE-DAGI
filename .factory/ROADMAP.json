@@ -95,11 +95,13 @@
     },
     {
       "id": "E6-work-intake",
-      "status": "planned",
-      "summary": "Intents from ROADMAP.json, agent-ready issues and supervisor findings (E9) instead of typed input.",
-      "acceptance": [],
+      "status": "done",
+      "summary": "Work intake: \"Pull next work\" claims the top item of one ranked queue (critical/high supervisor findings from .factory/FINDINGS.jsonl, then open agent-ready GitHub issues, then planned roadmap milestones whose dependencies are done, then medium/low findings), deduplicated by normalised title, and queues it for the architect like a typed intent. .factory/INTAKE.json holds the repo, token variable and a ledger: an item is claimed, done, back in the queue after a failed run, or escalated after 2 failed runs. Verified against a local recorded-response GitHub server; auto-chaining runs is not enabled (pacing is a needs-human decision).",
+      "acceptance": [
+        "intake.feature"
+      ],
       "reuse": [
-        "gh api (REST) or octocrab 0.55 (MIT OR Apache-2.0)"
+        "reqwest 0.13 (already in the graph through E5), GitHub REST issues endpoint"
       ]
     },
     {

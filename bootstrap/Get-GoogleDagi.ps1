@@ -89,7 +89,8 @@ try {
     if ($NoLaunch) { $Forward += '-NoLaunch' }
     # A child pwsh keeps the installer's own error handling and exit code intact.
     & (Join-Path $PSHOME 'pwsh') @Forward
-    exit $LASTEXITCODE
+    # Pasted into a console, 'exit' would close the window: only a script file exits.
+    if ($PSCommandPath) { exit $LASTEXITCODE }
 } catch {
     $Runtime = [System.Runtime.InteropServices.RuntimeInformation]
     $Message = @(
@@ -106,5 +107,6 @@ try {
     } catch {
         Write-Warning "Clipboard unavailable: $($_.Exception.Message)"
     }
-    exit 1
+    if ($PSCommandPath) { exit 1 }
+    $global:LASTEXITCODE = 1
 }

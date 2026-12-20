@@ -33,6 +33,7 @@ $ErrorActionPreference = 'Stop'
 
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $HostName = 'com.googledagi.cockpit'
+$RequiredRepoFiles = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension\manifest.json', 'extension\background.js', 'extension\content.js')
 
 function Test-PowerShellAstClean {
     param([Parameter(Mandatory)][string]$FilePath)
@@ -124,6 +125,34 @@ function Invoke-NativeChecked {
     if ($LogPath) { Write-Utf8LfText -Path $LogPath -Content $Out }
     if ($Code -ne 0) { throw "'$FilePath $($Arguments -join ' ')' failed (exit $Code).`n$Out" }
     return $Out
+}
+
+function Test-RepoRoot {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    foreach ($Required in $RequiredRepoFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Path $Required))) { return $false }
+    }
+    return $true
+}
+
+function Find-RepoRoot {
+    # Run as a file, the repository is the script folder's parent. Pasted into a console or run
+    # from a string, there is no script path: look in the current folder and its parent, then where
+    # Get-GoogleDagi.ps1 clones (<fixed drive>\DarkFactoryBuild\src\GOOGLE-DAGI, LOCALAPPDATA).
+    $Candidates = [System.Collections.Generic.List[string]]::new()
+    if ($PSScriptRoot) { $Candidates.Add((Split-Path -Path $PSScriptRoot -Parent)) }
+    $Here = (Get-Location).ProviderPath
+    if ($Here) {
+        $Candidates.Add($Here)
+        $Candidates.Add((Split-Path -Path $Here -Parent))
+    }
+    foreach ($DriveRoot in @(Get-FixedDataDrive -MinFree 0)) { $Candidates.Add((Join-Path $DriveRoot 'DarkFactoryBuild\src\GOOGLE-DAGI')) }
+    if ($env:LOCALAPPDATA) { $Candidates.Add((Join-Path $env:LOCALAPPDATA 'DarkFactoryBuild\src\GOOGLE-DAGI')) }
+    foreach ($Candidate in $Candidates) {
+        if (Test-RepoRoot -Path $Candidate) { return $Candidate }
+    }
+    return ''
 }
 
 function Get-VsWherePath {
@@ -324,9 +353,13 @@ try {
     if (-not $IsWindows) { throw 'This installer targets Windows (Chrome Native Messaging registration uses HKCU).' }
 
     $script:Step = 'locate repository'
-    if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Path $PSScriptRoot -Parent }
+    if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Find-RepoRoot }
+    if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+        throw 'Could not find the GOOGLE-DAGI repository. Run Get-GoogleDagi.ps1 (it clones the repository and passes its location), or run this installer as a file from the clone: pwsh -NoProfile -ExecutionPolicy Bypass -File <clone>\bootstrap\Install-GoogleDagi.ps1'
+    }
     $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
-    foreach ($Required in @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension\manifest.json', 'extension\background.js', 'extension\content.js')) {
+    Write-Host "[0/5] Repository: $RepoRoot" -ForegroundColor Cyan
+    foreach ($Required in $RequiredRepoFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $Required))) { throw "Repository file missing: $Required (is -RepoRoot correct?)" }
     }
 
@@ -430,5 +463,8 @@ try {
 } catch {
     $Report = Publish-FailureReport -ErrorRecord $_ -FactoryDir $FactoryDir -CompileLog $CompileLog
     Write-Host $Report -ForegroundColor Red
-    exit 1
+    # Pasted into a console there is no script file, and 'exit' would close the window (and the
+    # report with it): set the exit code and fall through instead.
+    if ($PSCommandPath) { exit 1 }
+    $global:LASTEXITCODE = 1
 }

@@ -55,6 +55,10 @@ jobs:
           cargo run -q --locked -p dagi-core --example dump_defaults > "$RUNNER_TEMP/defaults.json"
       - run: node tools/ci/check-consistency.mjs "$RUNNER_TEMP/defaults.json"
       - run: DF_FRAMES="$RUNNER_TEMP/frames.json" node --test tests/js/background.test.mjs
+      - name: API adapter end to end (recorded-response mock servers, no key)
+        run: |
+          cargo build -q --locked -p dagi-api --example api_dispatch
+          DF_API_DISPATCH=target/debug/examples/api_dispatch node --test tests/js/api-adapter.test.mjs
 
   browser:
     name: browser (content.js in Chromium fixtures)

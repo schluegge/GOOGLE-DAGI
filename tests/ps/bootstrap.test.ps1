@@ -132,6 +132,39 @@ try {
         ${env:ProgramFiles(x86)} = $SavedPf86
     }
 
+    # vswhere lookup must survive an unset ProgramFiles(x86) and fall back to ProgramFiles.
+    $SavedPf = $env:ProgramFiles
+    $SavedPf86 = ${env:ProgramFiles(x86)}
+    try {
+        ${env:ProgramFiles(x86)} = $null
+        $env:ProgramFiles = Join-Path $Tmp 'pf-vs'
+        Assert-True ((Get-VsWherePath) -eq '') 'no vswhere found, no exception, with ProgramFiles(x86) unset'
+        Assert-True (-not (Test-MsvcBuildTools)) 'MSVC reported missing instead of throwing'
+        $VsDir = Join-Path $env:ProgramFiles 'Microsoft Visual Studio/Installer'
+        New-Item -ItemType Directory -Path $VsDir -Force | Out-Null
+        $FakeVsWhere = Join-Path $VsDir 'vswhere.exe'
+        [IO.File]::WriteAllText($FakeVsWhere, '', $Utf8NoBom)
+        Assert-True ((Get-VsWherePath) -eq $FakeVsWhere) 'vswhere found under ProgramFiles when x86 is unset'
+    } finally {
+        $env:ProgramFiles = $SavedPf
+        ${env:ProgramFiles(x86)} = $SavedPf86
+    }
+
+    # The failure report names the step, the exact source line, the stack and the host.
+    $script:Step = 'unit-test step'
+    function Invoke-FailingStep { $null = Join-Path '' 'child' }
+    $Record = $null
+    try { Invoke-FailingStep } catch { $Record = $_ }
+    $ReportDir = Join-Path $Tmp 'report'
+    New-Item -ItemType Directory -Path $ReportDir | Out-Null
+    $Report = Publish-FailureReport -ErrorRecord $Record -FactoryDir $ReportDir 3>$null
+    Assert-True ($Report -match 'Step: unit-test step') 'report names the step'
+    Assert-True ($Report -match "Join-Path ''") 'report shows the failing source line'
+    Assert-True ($Report -match 'Invoke-FailingStep') 'report includes the stack'
+    Assert-True ($Report -match 'Host: PowerShell \d') 'report includes the host'
+    Assert-True (-not ($Report -match 'Script line:')) 'misleading line-number field is gone'
+    Assert-True (Test-Path -LiteralPath (Join-Path $ReportDir 'last_bootstrap_error.txt')) 'report is saved to .factory'
+
     # Drive probing never throws and returns plain paths.
     $Drives = @(Get-FixedDataDrive -MinFree 1)
     Assert-True (@($Drives | Where-Object { $_ -isnot [string] }).Count -eq 0) 'fixed-drive probe returns strings'

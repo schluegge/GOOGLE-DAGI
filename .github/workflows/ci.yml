@@ -59,6 +59,11 @@ jobs:
         run: |
           cargo build -q --locked -p dagi-api --example api_dispatch
           DF_API_DISPATCH=target/debug/examples/api_dispatch node --test tests/js/api-adapter.test.mjs
+      - name: MCP server end to end (official MCP SDK client over stdio)
+        run: |
+          cargo build -q --locked -p dagi-mcp
+          (cd tests/js && npm ci)
+          DF_MCP_BIN=target/debug/dagi-mcp node --test tests/js/mcp-server.test.mjs
 
   browser:
     name: browser (content.js in Chromium fixtures)

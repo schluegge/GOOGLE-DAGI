@@ -17,7 +17,7 @@ gates, the holdout scenarios and the reviewer verdict.
 | `crates/dagi-core/` | Deterministic core: wire framing, attachment store, context/heal packs, notebooks, selector registry, lessons, recon, telemetry. No UI, no I/O beyond `.factory/`. |
 | `cockpit/` | GPUI desktop app (`dagi-cockpit`): scheduler, SQLite journal, IPC hub on `127.0.0.1`, native-messaging proxy. |
 | `extension/` | MV3 extension: `background.js` (frame reassembly, routing) and `content.js` (DOM automation). |
-| `bootstrap/Install-GoogleDagi.ps1` | Windows host provisioning: toolchain, hash-gated build, extension identity, native host registration. |
+| `bootstrap/` | Windows: `Get-GoogleDagi.ps1` (git + clone/update, then installs) and `Install-GoogleDagi.ps1` (toolchain, hash-gated build, extension identity, native host registration). |
 | `tests/js/` | Node contract test (Rust frames into `background.js`) and Playwright fixture tests for `content.js`. |
 | `.factory/` | Durable project state: vision, roadmap, assumptions, infra requests, reuse ledger, holdout scenarios. |
 | `tools/ci/` | Gates used by CI and by you locally. |
@@ -43,6 +43,10 @@ DF_FRAMES=/tmp/frames.json node --test tests/js/background.test.mjs
 ```bash
 (cd tests/js && npm ci && npx playwright install chromium)
 node --test tests/js/content.playwright.test.mjs
+```
+
+```bash
+pwsh -NoProfile -File tests/ps/bootstrap.test.ps1
 ```
 
 ```bash

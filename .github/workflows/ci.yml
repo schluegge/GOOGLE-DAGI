@@ -74,7 +74,7 @@ jobs:
       - run: node --test tests/js/content.playwright.test.mjs
 
   windows:
-    name: windows (cockpit check, installer AST + analyzer)
+    name: windows (cockpit check, bootstrap AST + analyzer + tests)
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -85,15 +85,20 @@ jobs:
         with:
           key: windows
       - run: cargo check --workspace --locked
-      - name: Installer parses and passes PSScriptAnalyzer
+      - name: Bootstrap scripts parse and pass PSScriptAnalyzer
         shell: pwsh
         run: |
-          $tokens = $null; $errors = $null
-          $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD/bootstrap/Install-GoogleDagi.ps1", [ref]$tokens, [ref]$errors)
-          if ($errors.Count -gt 0) { $errors | Format-List; exit 1 }
+          foreach ($script in Get-ChildItem bootstrap -Filter *.ps1) {
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) { $errors | Format-List; exit 1 }
+          }
           if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { Install-Module PSScriptAnalyzer -Scope CurrentUser -Force }
-          $issues = Invoke-ScriptAnalyzer -Path bootstrap/Install-GoogleDagi.ps1 -Severity Error,Warning -ExcludeRule PSAvoidUsingWriteHost
+          $issues = Invoke-ScriptAnalyzer -Path bootstrap -Recurse -Severity Error,Warning -ExcludeRule PSAvoidUsingWriteHost
           if ($issues) { $issues | Format-Table -AutoSize; exit 1 }
+      - name: Bootstrap function tests
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/ps/bootstrap.test.ps1
 
   hygiene:
     name: hygiene (cargo-deny, shellcheck, actionlint, duplication)

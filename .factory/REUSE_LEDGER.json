@@ -78,6 +78,21 @@
       "default_features": false,
       "reason": "E5: OpenAI-compatible Chat Completions transport; already in the graph through anthropic and jsonschema",
       "verified": "Cargo.lock resolution 2026-12-20; redirects disabled so a bearer key never follows a redirect"
+    },
+    "rmcp": {
+      "version": "3.16.0",
+      "license": "Apache-2.0",
+      "msrv": "1.88",
+      "default_features": false,
+      "features": [
+        "server",
+        "macros",
+        "transport-io"
+      ],
+      "reason": "E8: official Rust MCP SDK for the cockpit's stdio server (tool router macros, JSON Schema from schemars 1.x, stdio transport)",
+      "api": "#[tool_router(router = tool_router)] impl S { #[tool(description = .., annotations(read_only_hint = true))] async fn t(&self, Parameters(a): Parameters<A>) -> CallToolResult }; #[tool_handler(router = self.tool_router)] impl ServerHandler for S { fn get_info(&self) -> ServerConfig { ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(Implementation::new(..)).with_instructions(..) } }; S.serve(rmcp::transport::stdio()).await?.waiting().await",
+      "verified": "crates.io API 2026-12-20 (max_stable_version 3.16.0, published 2026-12-17); source and tests read from the registry; defaults off because the default `chrono` feature is flagged by RUSTSEC-2026-0543 (rmcp README); exercised end to end by tests/js/mcp-server.test.mjs with @modelcontextprotocol/sdk",
+      "source": "https://github.com/modelcontextprotocol/rust-sdk"
     }
   },
   "npm": {
@@ -85,6 +100,13 @@
       "version": "1.63.0",
       "license": "Apache-2.0",
       "note": "pinned to the version verified in CI image; 1.66.1 is latest"
+    },
+    "@modelcontextprotocol/sdk": {
+      "version": "1.32.3",
+      "license": "MIT",
+      "node": ">=18",
+      "reason": "E8 spec: the reference MCP client (StdioClientTransport) drives dagi-mcp in tests/js/mcp-server.test.mjs, standing in for Claude Code, Codex and ChatGPT (A16)",
+      "verified": "registry.npmjs.org/@modelcontextprotocol/sdk/latest on 2026-12-20"
     }
   },
   "tools": {
@@ -148,13 +170,6 @@
   "planned": {
     "_note": "Candidates for E7 to E11, not yet dependencies. Versions and licences read from the crates.io and npm registry APIs on 2026-12-20. Re-verify when the milestone starts and move the entry to crates/npm.",
     "crates": {
-      "rmcp": {
-        "version": "3.16.0",
-        "license": "Apache-2.0",
-        "msrv": "1.88",
-        "source": "https://github.com/modelcontextprotocol/rust-sdk",
-        "for": "E8 cockpit MCP server"
-      },
       "octocrab": {
         "version": "0.55.6",
         "license": "MIT OR Apache-2.0",

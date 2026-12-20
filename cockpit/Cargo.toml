@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 dagi-core = { path = "../crates/dagi-core" }
 dagi-api = { path = "../crates/dagi-api" }
+dagi-mcp = { path = "../crates/dagi-mcp" }
 gpui-kit = "1.0.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util", "io-std"] }
 petgraph = "0.8"

@@ -25,7 +25,7 @@ serde_json.workspace = true
 schemars.workspace = true
 jsonschema = "0.66"
 jiff = "1.1"
-walkdir = "2.5"
+walkdir = "3.1"
 soft-canonicalize = { version = "0.5", features = ["anchored", "dunce"] }
 tree-sitter = "0.27"
 tree-sitter-md = { version = "0.5", features = ["parser"] }

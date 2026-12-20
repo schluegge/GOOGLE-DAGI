@@ -29,6 +29,7 @@ function Import-ScriptFunctions {
 }
 
 Import-ScriptFunctions -Path $Installer
+$RequiredRepoFiles = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension\manifest.json', 'extension\background.js', 'extension\content.js')
 Import-ScriptFunctions -Path $Getter
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $Pwsh = Join-Path $PSHOME 'pwsh'
@@ -164,6 +165,52 @@ try {
     Assert-True ($Report -match 'Host: PowerShell \d') 'report includes the host'
     Assert-True (-not ($Report -match 'Script line:')) 'misleading line-number field is gone'
     Assert-True (Test-Path -LiteralPath (Join-Path $ReportDir 'last_bootstrap_error.txt')) 'report is saved to .factory'
+
+    # Repository discovery without a script path (installer pasted into a console or run from a
+    # string). Functions loaded here have no $PSScriptRoot, exactly like that case.
+    $SavedLocal = $env:LOCALAPPDATA
+    Push-Location $RepoRoot
+    try {
+        Assert-True ((Find-RepoRoot) -eq $RepoRoot) 'repository found from the current folder'
+        Push-Location (Join-Path $RepoRoot 'bootstrap')
+        try { Assert-True ((Find-RepoRoot) -eq $RepoRoot) 'repository found from its bootstrap folder' } finally { Pop-Location }
+    } finally {
+        Pop-Location
+    }
+    $Elsewhere = Join-Path $Tmp 'elsewhere'
+    New-Item -ItemType Directory -Path $Elsewhere | Out-Null
+    Push-Location $Elsewhere
+    try {
+        $env:LOCALAPPDATA = Join-Path $Tmp 'local-clone'
+        Assert-True ((Find-RepoRoot) -eq '') 'no repository anywhere gives an empty result'
+        $Clone = Join-Path $env:LOCALAPPDATA 'DarkFactoryBuild/src/GOOGLE-DAGI'
+        foreach ($Rel in @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension/manifest.json', 'extension/background.js', 'extension/content.js')) {
+            $F = Join-Path $Clone $Rel
+            New-Item -ItemType Directory -Path (Split-Path -Path $F -Parent) -Force | Out-Null
+            [IO.File]::WriteAllText($F, '', $Utf8NoBom)
+        }
+        $Found = Find-RepoRoot
+        Assert-True (($Found -replace '\\', '/') -like '*/local-clone/DarkFactoryBuild/src/GOOGLE-DAGI') "Get-GoogleDagi clone location found ($Found)"
+        Remove-Item -LiteralPath (Join-Path $Clone 'Cargo.lock')
+        Assert-True ((Find-RepoRoot) -eq '') 'an incomplete clone is not accepted'
+    } finally {
+        Pop-Location
+        $env:LOCALAPPDATA = $SavedLocal
+    }
+
+    # Run as pasted text (no script file), a failing script must not exit the host process.
+    # The installer fails fast on a missing -RepoRoot before installing anything.
+    $Code = "& ([scriptblock]::Create([IO.File]::ReadAllText('$Installer'))) -RepoRoot '$(Join-Path $Tmp 'no-such-repo')' -NoLaunch *> `$null; 'STILL-HERE ' + `$LASTEXITCODE"
+    $Out = & $Pwsh -NoProfile -Command $Code
+    Assert-True ("$Out" -match 'STILL-HERE 1') "pasted installer keeps the console open and sets exit code 1 ($Out)"
+    if (-not $IsWindows) {
+        # Off Windows, Get-GoogleDagi fails at its first check, before any git or network use.
+        $Code = "& ([scriptblock]::Create([IO.File]::ReadAllText('$Getter'))) *> `$null; 'STILL-HERE ' + `$LASTEXITCODE"
+        $Out = & $Pwsh -NoProfile -Command $Code
+        Assert-True ("$Out" -match 'STILL-HERE 1') "pasted Get-GoogleDagi keeps the console open ($Out)"
+    }
+    $Out = & $Pwsh -NoProfile -File $Installer -RepoRoot (Join-Path $Tmp 'no-such-repo') -NoLaunch *> $null
+    Assert-True ($LASTEXITCODE -eq 1) 'installer run as a file exits 1 on failure'
 
     # Drive probing never throws and returns plain paths.
     $Drives = @(Get-FixedDataDrive -MinFree 1)

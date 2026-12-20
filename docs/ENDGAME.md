@@ -1,7 +1,8 @@
 # Endgame: zero-touch operation
 
-Goal: after **one** human act (sign in to Google once, in a profile the cockpit owns), everything
-runs on its own: browser, extension, notebooks, role tabs, work intake, verification and repair.
+Goal: after **one** human act (turn on remote debugging in your own signed-in Chrome once, and
+allow the cockpit), everything runs on its own: tabs, notebooks, role priming, work intake,
+verification and repair.
 The cockpit is a **reconciler**. It holds the desired state, measures the observed state, and
 issues the smallest action that closes the gap, forever, idempotently.
 
@@ -9,8 +10,8 @@ issues the smallest action that closes the gap, forever, idempotently.
 
 | Step | Today | Endgame |
 |---|---|---|
-| Load the extension | Human: chrome://extensions → Load unpacked | Cockpit launches its own browser profile with the extension loaded |
-| Sign in to Google | Human | Human, **once** per profile (the only irreducible step) |
+| Load the extension | Done (E3): not needed; the cockpit attaches to your Chrome over the DevTools protocol | One-time switch at chrome://inspect/#remote-debugging plus Allow |
+| Sign in to Google | Human | Already done: it is your everyday, signed-in Chrome |
 | Create notebooks, set instructions, add sources | Not automated at all: `content.js` can only *select* a notebook by name | Provisioning reconciler creates and syncs them from `.factory/notebooks/` |
 | Prime role tabs | Human: Ctrl+P or the toolbar button | Automatic once the bridge is up, auth is OK and notebooks are synced |
 | Re-prime after a crash or closed tab | Partly (`TAB_CLOSED` is reported) | Health loop restores the role pool |
@@ -51,27 +52,42 @@ stateDiagram-v2
 | Running | Nodes progress; no tab silent longer than its timeout | Reload the tab, re-prime, re-dispatch from the journal |
 | HumanGate | Captcha, unusual-traffic page, quota or consent dialog detected | Pause **all** tabs, notify, never attempt to solve |
 
-## 3. Browser ownership
+## 3. Browser ownership (E3: attach to your own Chrome)
 
-The cockpit owns a dedicated profile under the build root (`browser-profile/`). It never touches
-the user's everyday Chrome profile.
+The swarm runs in **your everyday, signed-in Chrome**. There is no separate profile, no browser
+download and no extension to load. Since Chrome 144, turning on "Allow remote debugging for this
+browser instance" at `chrome://inspect/#remote-debugging` makes Chrome write
+`<user-data-dir>/DevToolsActivePort` (port, then `/devtools/browser/<id>`). A local client
+connects to `ws://127.0.0.1:<port><path>` and Chrome asks the user to allow it. Google's
+`chrome-devtools-mcp --autoConnect` uses the same mechanism (checked in its npm source).
 
-- **Preferred: Chrome for Testing**, downloaded by the installer from Google's official
-  storage and SHA-256 checked. Chrome 137 removed `--load-extension` from branded Chrome builds, but
-  it still works in Chromium and Chrome for Testing
-  ([PSA](https://groups.google.com/a/chromium.org/g/chromium-extensions/c/1-g8EFx2BBY)).
-  Launch: `--user-data-dir=<root>\browser-profile --load-extension=<root>\extension
-  --no-first-run --no-default-browser-check`. No remote debugging port and no
-  `--enable-automation`: the bridge stays native messaging.
-- **Fallback: branded Chrome with a dedicated profile.** One additional human step, done once:
-  Load unpacked. The persistent manifest key keeps the extension ID stable, so it survives restarts and
-  updates.
-- **Rejected:** force-install policy. On Windows machines not joined to a domain,
-  `ExtensionInstallForcelist` only installs Chrome Web Store extensions
-  ([Google](https://support.google.com/chrome/a/answer/7532015)). Publishing a google.com
-  automation extension to the Web Store is not a realistic path.
-- The native host is registered under every key a Chrome flavour may read (Chrome, Chrome for
-  Testing, Chromium). See assumption A8.
+- **One-time human steps:** turn the switch on once, and click Allow when Chrome asks. The
+  cockpit status names whichever step is missing ("turn on chrome://inspect/#remote-debugging",
+  "click Allow in Chrome's remote debugging dialog") and retries with back-off from 2 to 60 s.
+- **Only our tabs.** The cockpit opens its own tabs (`Target.createTarget`; the first in a new
+  window) and attaches only to those. Tab ids are recorded in `.factory/cdp_targets.json`, so the
+  next run closes what the previous one left open. Your other tabs are never read or touched.
+- **Isolated world, polled.** `content.js` runs in an isolated world named `dagi`, injected at
+  document start (`Page.addScriptToEvaluateOnNewDocument {worldName}`). Page scripts cannot see
+  it. Page → cockpit messages wait in an outbox in that world and are drained a few times a
+  second with `Runtime.evaluate`. **`Runtime.enable` is never called and no binding is used**:
+  both are well-known automation fingerprints, and these tabs run in your own Google profile.
+  Only `Page.enable` is used (document-start scripts need it).
+- **No throttling.** Each drain also runs one capture check, so a hidden tab's throttled timers
+  never delay a captured answer.
+- **Fallback until proven on the PC:** the extension and its native host are still installed.
+  While Chrome can be attached, an extension connection is parked; it takes over only after the
+  attach bridge has let go or failed three times in a row. E3b removes the extension.
+
+Rejected, with reasons:
+
+| Option | Why not |
+|---|---|
+| Chrome for Testing in a cockpit-owned profile (`--load-extension`) | Google sign-in may be refused in test builds; a second profile means a second sign-in; a ~330 MB download per Chrome release |
+| `--remote-debugging-port` on the everyday profile | Chrome 136+ ignores it for the default user-data dir, by design |
+| Extension install over the DevTools pipe (`Extensions.loadUnpacked`) | Persistence reports conflict; pipe handles on Windows need `unsafe` (forbidden here) |
+| Force-install policy | Only Web Store extensions on machines without a domain |
+| Gemini Notebook API for provisioning | Checked 2026-12-20: no notebook instructions field, no source delete, Cloud project and OAuth client required (A20) |
 
 ## 4. Notebook provisioning reconciler
 
@@ -124,7 +140,7 @@ A browser tab is one adapter. The endgame adds a second one:
 
 | Adapter | What it is | When |
 |---|---|---|
-| `browser` | AI Mode tabs via the extension (v14) | Interactive use; notebooks; image input |
+| `browser` | AI Mode tabs in your own Chrome (attach, E3; extension as fallback) | Interactive use; notebooks; image input |
 | `api` | Any OpenAI-compatible or Anthropic Messages endpoint; instructions = system prompt, packs = attachments or inline | Unattended runs, CI, the self-maintaining repo |
 
 The same packs, the same gates (schema, AST, compiler, holdouts, reviewer) and the same lessons
@@ -139,7 +155,8 @@ the person at the desk.
 |---|---|---|
 | E1 | System state machine and auto-prime on Primed-readiness; health loop re-primes lost roles | Done: `lifecycle` unit tests, cockpit bus tests |
 | E2 | Provisioning planner (dagi-core), wire messages, `content.js` actuator, registry keys for the notebook UI | Done against fixtures. Live UI: needs INFRA-001 (A10) |
-| E3 | Browser supervisor: Chrome for Testing download and launch, profile ownership, auth probe, native-host keys | Launch logic: yes. Windows plus a live sign-in: needs the PC |
+| E3 | Attach to your own Chrome over CDP (DevToolsActivePort, isolated world, polled outbox), extension kept as fallback | Done: real-Chromium test in CI (`attach` job). Windows approval dialog (A17): needs the PC |
+| E3b | Remove the extension, native host and registry keys once attach works on the PC | After the first PC run |
 | E4 | Selector self-heal with replay validation | Yes, with saved DOM fixtures |
 | E5 | `api` compute adapter behind the scheduler | Done: `compute` and `dagi-api` unit tests, cockpit `api_route` tests, `api-adapter.test.mjs` against recorded-response mocks. Live key: optional (A12). Configuration: `docs/COMPUTE.md` |
 | E6 | Work intake from `ROADMAP.json`, `agent-ready` issues and supervisor findings | Done: `intake` and `github` unit tests, cockpit `intake_route` tests against a recorded-response GitHub server. Configuration: `docs/INTAKE.md` |

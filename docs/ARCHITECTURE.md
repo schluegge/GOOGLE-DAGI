@@ -11,21 +11,27 @@ judge of truth (schema, AST, compiler, holdouts, reviewer).
 ```mermaid
 flowchart LR
   subgraph Host["Windows host (user volume)"]
-    C["dagi-cockpit (GPUI)\nDAG · scheduler · journal"]
-    P["dagi-cockpit --native-host\nstdio ⇄ TCP proxy"]
+    C["dagi-cockpit (GPUI)\nDAG · scheduler · journal\ncdp_bridge"]
+    P["dagi-cockpit --native-host\nstdio ⇄ TCP proxy (fallback)"]
     F[".factory/\nSELECTORS · NOTEBOOKS · LESSONS\nattachments · DOM_RECON · journal"]
-    C <-->|"127.0.0.1 + HUB_AUTH token"| P
+    C <-.->|"127.0.0.1 + HUB_AUTH token"| P
     C --- F
   end
-  subgraph Chrome
-    B["background.js\nframe reassembly · routing"]
+  subgraph Chrome["Your signed-in Chrome"]
+    B["background.js (fallback)\nframe reassembly · routing"]
     T1["content.js: architect"]
     T2["content.js: worker-n"]
     T3["content.js: reviewer"]
-    B --> T1 & T2 & T3
+    B -.-> T1 & T2 & T3
   end
-  P <-->|native messaging| B
+  C <-->|"CDP over ws://127.0.0.1 (E3)\nisolated world 'dagi', polled outbox"| T1 & T2 & T3
+  P <-.->|native messaging| B
 ```
+
+The primary bridge (E3) is the cockpit attached to your own Chrome over the DevTools protocol,
+after the one-time switch at `chrome://inspect/#remote-debugging`. It opens and drives only its
+own tabs. The extension path (dotted) stays as a fallback until the attach path is proven on the
+PC (E3b removes it). Only one bridge owns the outbound queues at a time.
 
 ## The core is hexagonal
 

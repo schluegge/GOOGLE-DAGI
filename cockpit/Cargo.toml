@@ -37,6 +37,7 @@ tree-sitter-html = "0.23"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tracing-appender = "0.2"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
 dagi-api = { path = "../crates/dagi-api", features = ["mock"] }

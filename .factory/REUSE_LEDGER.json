@@ -78,6 +78,14 @@
       "default_features": false,
       "reason": "E5: OpenAI-compatible Chat Completions transport; already in the graph through anthropic and jsonschema; E6: GitHub REST issue fetch (dagi_api::github)",
       "verified": "Cargo.lock resolution 2026-12-20; redirects disabled so a bearer key never follows a redirect"
+    },
+    "tungstenite": {
+      "version": "0.30.0",
+      "license": "MIT OR Apache-2.0",
+      "features": "default-features = false, [\"handshake\"] (plain ws:// to 127.0.0.1 only, no TLS)",
+      "api": "tungstenite::client(url, TcpStream) -> (WebSocket, Response); ws.read() / ws.send(Message::text(..)); read timeout on the TcpStream gives WouldBlock/TimedOut, then retry",
+      "reason": "E3 CDP attach: the cockpit talks to the user's Chrome over its DevTools WebSocket. Sync client fits the cockpit's thread model; adds only sha1 to Cargo.lock",
+      "verified": "crates.io API 2026-12-20 (max_stable_version 0.30.0, rust_version 1.85, license MIT OR Apache-2.0); real-Chromium test cdp_attach_boots_dispatches_and_repairs_in_real_chromium"
     }
   },
   "npm": {
@@ -124,6 +132,18 @@
     {
       "fact": "Content scripts cannot open the OS file picker without user activation; File objects can be assigned to input.files via DataTransfer",
       "used_by": "content.js attachFiles()"
+    },
+    {
+      "fact": "Chrome 144+: 'Allow remote debugging for this browser instance' at chrome://inspect/#remote-debugging writes DevToolsActivePort into the user-data dir and shows an approval dialog for each connecting client. Chrome 136+ ignores --remote-debugging-port on the default user-data dir, so the switch is the only supported way to attach to the everyday profile",
+      "used_by": "cockpit/src/cdp_bridge.rs, dagi-core cdp::parse_active_port, installer Chrome version check"
+    },
+    {
+      "fact": "Page.addScriptToEvaluateOnNewDocument {worldName} runs a script in a named isolated world of every new document; Runtime.addBinding {executionContextName} installs a binding only in contexts of that name, and Runtime.bindingCalled carries executionContextId, so neither Runtime.enable nor Page.enable is needed",
+      "used_by": "cdp_bridge open_tab / io_loop; verified in Chrome for Testing 158 by the real-browser test"
+    },
+    {
+      "fact": "Gemini Notebook API (notebook.googleapis.com/v1, public preview): notebooks create/get/list/patch with fields name, displayName, createTime only; sources create/upload/get/list (web, YouTube, text, Markdown, files). No notebook instructions field, no source delete (roadmap), personal accounts only, OAuth client in a user-created Google Cloud project plus x-goog-user-project",
+      "used_by": "E3 decision: no API provisioning backend (instructions cannot be set, stale sources cannot be removed). Read 2026-12-20 from developers.google.com/notebook reference, authentication and roadmap pages"
     }
   ],
   "removed": {
@@ -243,5 +263,14 @@
         "used_by": "E7"
       }
     ]
+  },
+  "references": {
+    "chrome-devtools-mcp": {
+      "version": "1.17.0 (npm)",
+      "license": "BSD-3-Clause",
+      "used_as": "reference only, not a dependency",
+      "fact": "--autoConnect reads <user-data-dir>/DevToolsActivePort (line 1 port, line 2 /devtools/browser/<id>) and connects to ws://127.0.0.1:<port><path>; Chrome 144+ writes the file once chrome://inspect/#remote-debugging is enabled and asks the user to allow each client",
+      "verified": "npm tarball out/Default/gen/src/BrowserManager.js around L440-470, read 2026-12-20"
+    }
   }
 }

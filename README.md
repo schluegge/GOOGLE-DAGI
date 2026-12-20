@@ -29,27 +29,40 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PROTOCOL.md](docs/PRO
 
 ## Quick start (Windows 10/11, PowerShell 7, Chrome)
 
-```powershell
-git clone https://github.com/schluegge/GOOGLE-DAGI.git E:\GOOGLE-DAGI
-```
+`bootstrap/Get-GoogleDagi.ps1` is the only file you need. It installs git if it's missing,
+clones this repository (the first time, a private repo opens a GitHub sign-in in your browser),
+and runs the installer. Copy the script's contents to your clipboard, then in **PowerShell 7**
+run:
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File E:\GOOGLE-DAGI\bootstrap\Install-GoogleDagi.ps1 -Workspace E:\projects\demo
+Get-Clipboard -Raw | Set-Content -Path "$env:USERPROFILE\Get-GoogleDagi.ps1" -Encoding UTF8; pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Get-GoogleDagi.ps1"
 ```
 
-The installer is idempotent and needs no admin rights. It:
-1. anchors caches and build output on your largest non-system drive (`<drive>:\DarkFactoryBuild`);
-2. installs Rust and the MSVC build tools with winget, only if they are missing;
-3. builds `dagi-cockpit`, and skips the build when the sources have not changed;
-4. deploys the extension with a stable per-machine ID;
-5. registers the native messaging host under `HKCU`;
-6. starts the cockpit.
+If `pwsh` is not recognised, install PowerShell 7 first, in any PowerShell window:
+
+```powershell
+winget install --id Microsoft.PowerShell -e --source winget
+```
+
+After the first run, update and rebuild with:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Get-GoogleDagi.ps1"
+```
+
+What happens (idempotent, no admin rights except the one-time Build Tools install):
+1. The source is cloned to `<drive>:\DarkFactoryBuild\src\GOOGLE-DAGI` on your largest fixed non-system drive.
+2. Build output and temp files go to `<drive>:\DarkFactoryBuild\google-dagi`.
+3. The Visual Studio C++ Build Tools are installed with winget if they are missing. This shows a UAC prompt, downloads 3–6 GB and takes 10–30 minutes.
+4. rustup is reused if you have it, or installed on the build drive (SHA-256 checked). The compiler version pinned in `rust-toolchain.toml` is installed.
+5. `dagi-cockpit` is built. The first build takes 10–20 minutes and later runs skip it when the sources are unchanged. Compiler output streams live.
+6. The extension is deployed with a stable per-machine ID, the native messaging host is registered under `HKCU`, and the cockpit starts.
 
 Then, once only: open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**
 and choose the folder the installer prints.
 
-If the installer fails, it writes `.factory/last_bootstrap_error.txt` and copies a short
-diagnostic to your clipboard.
+If anything fails, the error (with the first and last lines of the compiler log) is copied to
+your clipboard and saved to `.factory/last_bootstrap_error.txt`. Paste it back to the agent.
 
 ## Repository layout
 

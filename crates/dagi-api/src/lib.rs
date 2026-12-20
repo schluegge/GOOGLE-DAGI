@@ -21,6 +21,7 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 
 pub mod github;
+pub mod report;
 
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;

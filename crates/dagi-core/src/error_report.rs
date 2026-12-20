@@ -1023,6 +1023,15 @@ mod tests {
         let text = "error[E0425]: cannot find value `x` in this scope --> src/main.rs:10:5";
         assert_eq!(r.redact(text), text);
         assert_eq!(r.redact("Grüße ünïcode ok"), "Grüße ünïcode ok");
+        // Random-looking: 32+ characters with upper case, lower case and digits.
+        let mixed = "xY7".repeat(11);
+        assert_eq!(r.redact(&mixed), REDACTED);
+        assert_eq!(r.redact(&mixed[..31]), &mixed[..31]);
+        let no_upper = "xy7".repeat(11);
+        assert_eq!(r.redact(&no_upper), no_upper);
+        let no_digit = "xYz".repeat(11);
+        assert_eq!(r.redact(&no_digit), no_digit);
+        assert_eq!(r.redact("a://@b"), "a://@b");
     }
 
     #[test]
@@ -1034,6 +1043,9 @@ mod tests {
         let red = r.report(&raw);
         let all = serde_json::to_string(&red).unwrap();
         assert!(!all.contains("topsecret"), "{all}");
+        assert_eq!(red.error, "failed [redacted]");
+        assert_eq!(red.source, "launcher");
+        assert_eq!(red.versions["x"], REDACTED);
     }
 
     #[test]
@@ -1042,6 +1054,8 @@ mod tests {
         let b = fingerprint(&report("timeout after 45 s on port 9555", ""));
         let c = fingerprint(&report("Disk full", ""));
         assert_eq!(a, b);
+        assert_eq!(fingerprint(&report("  disk   FULL\t", "")), c);
+        assert_ne!(fingerprint(&report("diskfull", "")), c);
         assert_ne!(a, c);
         assert_eq!(a.len(), 12);
         let d1 = fingerprint(&report(
@@ -1184,6 +1198,10 @@ mod tests {
         fs::write(Ledger::path(&dir), "not json").unwrap();
         assert_eq!(Ledger::load(&dir), Ledger::default());
         assert_eq!(ReportConfig::load(&dir).unwrap(), ReportConfig::default());
+        fs::write(ReportConfig::path(&dir), r#"{"repo": "a/b"}"#).unwrap();
+        assert!(ReportConfig::load(&dir).unwrap().enabled);
+        fs::write(ReportConfig::path(&dir), r#"{"token_env": "1BAD"}"#).unwrap();
+        assert!(ReportConfig::load(&dir).is_err());
         fs::write(
             ReportConfig::path(&dir),
             r#"{"enabled": false, "repo": "a/b"}"#,

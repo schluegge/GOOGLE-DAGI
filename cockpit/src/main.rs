@@ -1,6 +1,8 @@
 mod api_route;
+mod cdp_bridge;
+mod intake_route;
 
-use dagi_core::{compute::ComputeConfig, hub_auth, swarm_ext};
+use dagi_core::{cdp, compute::ComputeConfig, hub_auth, swarm_ext};
 use gpui_kit::component::{
     badge::Badge,
     button::{Button, ButtonVariants as _},
@@ -552,10 +554,33 @@ impl LifeState {
     }
 }
 
+/// Which bridge owns the outbound queues. Only one drives Chrome at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BridgeKind {
+    /// The MV3 extension through the native-messaging host (fallback until E3b).
+    Native,
+    /// The cockpit attached to the user's own Chrome over the DevTools protocol (E3).
+    Cdp,
+}
+
+impl BridgeKind {
+    fn label(self) -> &'static str {
+        match self {
+            BridgeKind::Native => "extension",
+            BridgeKind::Cdp => "attached to your Chrome",
+        }
+    }
+}
+
 struct SharedBus {
     workspace: PathBuf,
     worker_tab_count: usize,
     bridge_connected: bool,
+    bridge_owner: Option<BridgeKind>,
+    /// Why the attach bridge is not connected yet (shown while offline).
+    bridge_hint: String,
+    /// Chrome has remote debugging on and the attach bridge is trying: the extension waits.
+    cdp_wanted: bool,
     shadow_git: bool,
     pending_toast: Option<String>,
     journal: DurableSqliteJournal,
@@ -583,6 +608,46 @@ struct SharedBus {
 }
 
 impl SharedBus {
+    /// Queues `raw` for the architect: the typed intent and the intake (E6) share this path.
+    fn queue_architect_intent(&mut self, raw: &str) {
+        self.reconcile();
+        let worker_count = self
+            .workers
+            .values()
+            .filter(|w| w.role != "architect")
+            .count()
+            .max(1);
+        let prompt = compile_architect_prompt(&self.workspace, worker_count, raw);
+        self.dag_intent = raw.to_string();
+        self.dag_graph.clear();
+        self.node_lookup.clear();
+        self.topo_order.clear();
+        let arch_msg_id = clock::now_millis().to_string();
+        let repo_map = build_repo_map_pack(&self.workspace);
+        let arch_compact = packs::compact_architect_prompt(worker_count, raw, "REPO_MAP.md");
+        self.stage_attachments(
+            &arch_msg_id,
+            "architect",
+            &arch_compact,
+            true,
+            vec![("REPO_MAP.md".into(), repo_map)],
+        );
+        self.outbound_queue.push_back(OutboundBridgeMsg {
+            msg_type: "DISPATCH_PROMPT".into(),
+            msg_id: arch_msg_id,
+            role: "architect".into(),
+            node_id: String::new(),
+            prompt,
+            use_canvas: false,
+            worker_count: 0,
+        });
+        self.status = format!("AI Mode Architect decomposing DAG for: {}", raw);
+        self.log(
+            "INFO",
+            format!("Queued intent for Google AI Mode Architect: \"{}\"", raw),
+        );
+    }
+
     fn log(&mut self, level: &str, msg: impl Into<String>) {
         let ts = clock::now_fmt("%H:%M:%S");
         let text = msg.into();
@@ -806,11 +871,39 @@ impl SharedBus {
         }
     }
 
+    fn offline_text(&self) -> String {
+        if self.bridge_hint.is_empty() {
+            "Waiting for Chrome: turn on chrome://inspect/#remote-debugging once (or connect the extension)".into()
+        } else {
+            format!("Waiting for Chrome: {}", self.bridge_hint)
+        }
+    }
+
+    /// Records why attaching to Chrome is not done yet; shown in the status while offline.
+    fn set_bridge_hint(&mut self, hint: &str) {
+        if self.bridge_hint == hint {
+            return;
+        }
+        self.bridge_hint = hint.to_string();
+        if !hint.is_empty() {
+            self.log("INFO", format!("Chrome attach: {hint}"));
+        }
+        if self.life.phase == Phase::Offline {
+            self.status = format!("[{}] {}", Phase::Offline.as_str(), self.offline_text());
+        }
+    }
+
+    /// The extension may take the queues only when no bridge owns them and the attach bridge
+    /// is not trying (attach is the primary path; the extension is the fallback).
+    fn native_may_claim(&self) -> bool {
+        self.bridge_owner.is_none() && !self.cdp_wanted
+    }
+
     fn on_phase_change(&mut self, phase: Phase) {
         let primed = self.workers.values().filter(|w| w.primed).count();
         let total = self.workers.len();
         let (level, text) = match phase {
-            Phase::Offline => ("WARN", "Waiting for the Chrome extension to connect".to_string()),
+            Phase::Offline => ("WARN", self.offline_text()),
             Phase::HumanGate => (
                 "WARN",
                 format!(
@@ -1635,7 +1728,7 @@ fn compile_architect_prompt(workspace: &Path, worker_count: usize, intent: &str)
     let schema_json = serde_json::to_string_pretty(&schema_for!(IncomingDagGraph))
         .unwrap_or_else(|_| "{}".to_string());
     format!(
-        "You are the ARCHITECT PLANNER NODE in a Zero-CDP Google AI Mode + Canvas Multi-Chat DAG Swarm ({} parallel Canvas workers online).\nWORKSPACE: {} | EXISTING_FILES: {:?}\n\nDecompose the user intent below into an acyclic Directed Acyclic Graph (DAG) of file-level tasks.\nEmit ONLY a single fenced {}json block conforming strictly to this JSON Schema:\n{}json\n{}\n{}\n\nRULES:\n- Graph MUST be strictly acyclic (validated by petgraph::algo::is_cyclic_directed).\n- Maximize parallelism by keeping independent modules with depends_on: [].\n- Downstream nodes automatically receive verified public symbol signatures extracted via tree-sitter from their depends_on files.\n\nUSER INTENT: {}",
+        "You are the ARCHITECT PLANNER NODE in a Google AI Mode + Canvas Multi-Chat DAG Swarm ({} parallel Canvas workers online).\nWORKSPACE: {} | EXISTING_FILES: {:?}\n\nDecompose the user intent below into an acyclic Directed Acyclic Graph (DAG) of file-level tasks.\nEmit ONLY a single fenced {}json block conforming strictly to this JSON Schema:\n{}json\n{}\n{}\n\nRULES:\n- Graph MUST be strictly acyclic (validated by petgraph::algo::is_cyclic_directed).\n- Maximize parallelism by keeping independent modules with depends_on: [].\n- Downstream nodes automatically receive verified public symbol signatures extracted via tree-sitter from their depends_on files.\n\nUSER INTENT: {}",
         worker_count,
         workspace.display(),
         files,
@@ -1677,7 +1770,8 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
         "BRIDGE_HANDSHAKE" => {
             let mut b = bus.lock().unwrap();
             b.bridge_connected = true;
-            b.status = "Chrome Native Extension Connected — starting up".into();
+            let via = b.bridge_owner.map_or("bridge", BridgeKind::label);
+            b.status = format!("Chrome connected ({via}) — starting up");
             // The extension reports the roles it still holds primed tabs for; after a service
             // worker restart that list is empty and every tab is re-primed.
             for (role, w) in b.workers.iter_mut() {
@@ -1688,10 +1782,7 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
             }
             b.life.reset_requests();
             b.push_handshake_frames();
-            b.log(
-                "OK",
-                "Chrome Native Messaging Extension handshake established",
-            );
+            b.log("OK", format!("Chrome bridge handshake established ({via})"));
             b.reconcile();
         }
         "AUTH_STATE" => {
@@ -1975,6 +2066,7 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
                             .all(|n| n.state == DagNodeState::Completed);
                         if all_done {
                             let _ = b.journal.mark_run_completed(&run_id);
+                            b.intake_run_finished(Ok(()));
                             b.status =
                                 "All Google AI Mode Canvas DAG Nodes Completed & Journaled!".into();
                             b.pending_toast =
@@ -2088,6 +2180,7 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
                             }
                             b.refresh_dot_export();
                             b.log("ERR", format!("Node [{}] exhausted retries: {}", nid, err));
+                            b.intake_run_finished(Err(&err));
                         }
                     }
                 }
@@ -2307,14 +2400,35 @@ fn start_cockpit_ipc_hub(bus: Arc<Mutex<SharedBus>>, bridge_port: u16, token: Ar
                     warn!("IPC hub rejected an unauthenticated connection");
                     return;
                 }
+                // Park while the attach bridge owns Chrome or is trying to: nothing is read, so
+                // the extension's handshake waits in the socket until this connection may claim.
+                let _ = reader
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_millis(250)));
+                let generation = loop {
+                    {
+                        let mut b = bus_conn.lock().unwrap();
+                        if b.native_may_claim() {
+                            b.bridge_owner = Some(BridgeKind::Native);
+                            b.bridge_connected = true;
+                            b.life.bridge_generation += 1;
+                            break b.life.bridge_generation;
+                        }
+                    }
+                    let mut probe = [0u8; 1];
+                    match reader.get_ref().peek(&mut probe) {
+                        Ok(0) => return,
+                        Ok(_) => thread::sleep(Duration::from_millis(250)),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => return,
+                    }
+                };
                 let _ = reader.get_ref().set_read_timeout(None);
                 let mut write_stream = stream;
-                let generation = {
-                    let mut b = bus_conn.lock().unwrap();
-                    b.bridge_connected = true;
-                    b.life.bridge_generation += 1;
-                    b.life.bridge_generation
-                };
 
                 // Reader loop: Native Host proxy -> SharedBus
                 let bus_reader = bus_conn.clone();
@@ -2378,6 +2492,7 @@ fn start_cockpit_ipc_hub(bus: Arc<Mutex<SharedBus>>, bridge_port: u16, token: Ar
                 let mut b = bus_conn.lock().unwrap();
                 if b.life.bridge_generation == generation {
                     b.bridge_connected = false;
+                    b.bridge_owner = None;
                     b.reconcile();
                 }
             });
@@ -2412,7 +2527,7 @@ impl CockpitView {
     fn new(bus: Arc<Mutex<SharedBus>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let intent_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
-                "Declare high-level system intent (Zero-CDP Google AI Mode + Auto-Primed Canvas Swarm)...",
+                "Declare high-level system intent (Google AI Mode + Auto-Primed Canvas Swarm)...",
             )
         });
         let _sub = cx.subscribe_in(&intent_input, window, |this, _, event, window, cx| {
@@ -2511,42 +2626,8 @@ impl CockpitView {
         self.intent_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         let mut b = self.bus.lock().unwrap();
-        b.reconcile();
-        let worker_count = b
-            .workers
-            .values()
-            .filter(|w| w.role != "architect")
-            .count()
-            .max(1);
-        let prompt = compile_architect_prompt(&b.workspace, worker_count, &raw);
-        b.dag_intent = raw.clone();
-        b.dag_graph.clear();
-        b.node_lookup.clear();
-        b.topo_order.clear();
-        let arch_msg_id = clock::now_millis().to_string();
-        let repo_map = build_repo_map_pack(&b.workspace);
-        let arch_compact = packs::compact_architect_prompt(worker_count, &raw, "REPO_MAP.md");
-        b.stage_attachments(
-            &arch_msg_id,
-            "architect",
-            &arch_compact,
-            true,
-            vec![("REPO_MAP.md".into(), repo_map)],
-        );
-        b.outbound_queue.push_back(OutboundBridgeMsg {
-            msg_type: "DISPATCH_PROMPT".into(),
-            msg_id: arch_msg_id,
-            role: "architect".into(),
-            node_id: String::new(),
-            prompt,
-            use_canvas: false,
-            worker_count: 0,
-        });
-        b.status = format!("AI Mode Architect decomposing DAG for: {}", raw);
-        b.log(
-            "INFO",
-            format!("Queued intent for Google AI Mode Architect: \"{}\"", raw),
-        );
+        b.intake_release("typed intent");
+        b.queue_architect_intent(&raw);
         cx.notify();
     }
 }
@@ -2776,6 +2857,17 @@ impl Render for CockpitView {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.dispatch_intent(window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("btn-pull-intake")
+                            .small()
+                            .icon(IconName::Inbox)
+                            .label("Pull next work")
+                            .tooltip("Findings, agent-ready issues and ready roadmap milestones")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                intake_route::pull_next_work(this.bus.clone());
+                                cx.notify();
+                            })),
                     ),
             )
             .child(
@@ -2879,7 +2971,7 @@ impl Render for CockpitView {
                                     .text_color(theme.muted_foreground)
                                     .child(match &w.busy_node {
                                         Some(nid) => format!("Executing AI Mode Canvas Node: {}", nid),
-                                        None => "Zero-CDP Duplex Native Proxy - Idle".into(),
+                                        None => "Chrome bridge idle".into(),
                                     }),
                             )
                     })),
@@ -3075,6 +3167,23 @@ fn main() {
             .iter()
             .any(|a| a.starts_with("chrome-extension://"));
 
+    let flag = |name: &str| {
+        raw_args
+            .iter()
+            .find_map(|a| a.strip_prefix(name))
+            .map(str::to_string)
+    };
+    // E3: the Chrome whose DevToolsActivePort is read (default: the everyday profile root).
+    let chrome_user_data_dir = flag("--chrome-user-data-dir=")
+        .map(PathBuf::from)
+        .or_else(|| cdp::default_user_data_dir(std::env::consts::OS, |k| std::env::var(k).ok()));
+    // Test hook: tabs open this URL instead of AI Mode.
+    let aimode_url = flag("--aimode-url=")
+        .or_else(|| std::env::var("DAGI_AIMODE_URL").ok())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| cdp_bridge::AI_MODE_URL.to_string());
+    let attach_enabled = !raw_args.iter().any(|a| a == "--no-cdp");
+
     let positional: Vec<String> = raw_args
         .into_iter()
         .filter(|a| !a.starts_with("--") && !a.starts_with("chrome-extension://"))
@@ -3205,6 +3314,9 @@ fn main() {
         workspace: ws,
         worker_tab_count: worker_tabs,
         bridge_connected: false,
+        bridge_owner: None,
+        bridge_hint: String::new(),
+        cdp_wanted: false,
         shadow_git,
         pending_toast: None,
         journal,
@@ -3226,10 +3338,9 @@ fn main() {
         logs: vec![TelemetryLine {
             ts: clock::now_fmt("%H:%M:%S"),
             level: "OK".into(),
-            text: "Zero-CDP Google AI Mode + Canvas Orchestrator v14.0 starting...".into(),
+            text: "Google AI Mode + Canvas Orchestrator v14.0 starting...".into(),
         }],
-        status: "[offline] Waiting for the Chrome extension; tabs open and prime by themselves"
-            .into(),
+        status: "[offline] Waiting for Chrome; tabs open and prime by themselves".into(),
         last_checkpoint: None,
         api: api_route::ApiState::new(compute_config),
     };
@@ -3238,6 +3349,9 @@ fn main() {
     }
 
     initial_bus.restore_from_sqlite_journal();
+    if initial_bus.current_run_id.is_empty() {
+        initial_bus.intake_release("no run survived the restart");
+    }
     let drift = initial_bus.notebooks.drift_summary();
     if drift.is_empty() {
         initial_bus.log("OK", "AI Mode notebooks in sync with .factory/notebooks/");
@@ -3255,6 +3369,18 @@ fn main() {
 
     start_lifecycle_ticker(bus.clone());
     api_route::start_api_pump(bus.clone());
+    match chrome_user_data_dir.filter(|_| attach_enabled) {
+        Some(dir) => {
+            let cfg = cdp_bridge::CdpConfig {
+                user_data_dir: dir,
+                start_url: aimode_url,
+                factory_dir: factory_dir.clone(),
+            };
+            cdp_bridge::prepare(&bus, &cfg);
+            cdp_bridge::start(bus.clone(), cfg);
+        }
+        None => info!("Chrome attach disabled; only the extension bridge can connect"),
+    }
     match hub_token {
         Ok(token) => start_cockpit_ipc_hub(bus.clone(), bridge_port, Arc::new(token)),
         // Without a token the hub would accept anyone on this machine, so it stays off.
@@ -3326,6 +3452,9 @@ mod v14_wiring_tests {
             workspace: ws,
             worker_tab_count: 1,
             bridge_connected: true,
+            bridge_owner: None,
+            bridge_hint: String::new(),
+            cdp_wanted: false,
             shadow_git: false,
             pending_toast: None,
             current_run_id: String::new(),
@@ -4017,6 +4146,151 @@ mod v14_wiring_tests {
         assert!(!frames.iter().any(|f| f["type"] == "PROVISION_NOTEBOOK"));
         assert_eq!(prime_roles(&frames).len(), 1);
         assert_eq!(b.life.phase, Phase::Priming);
+    }
+
+    #[test]
+    fn the_offline_status_names_the_attach_step() {
+        let mut b = bus_for("hint");
+        b.bridge_connected = false;
+        b.life.phase = Phase::Ready;
+        b.reconcile();
+        assert!(b.status.starts_with("[offline]"), "{}", b.status);
+        assert!(
+            b.status.contains("chrome://inspect/#remote-debugging"),
+            "{}",
+            b.status
+        );
+        b.set_bridge_hint("click Allow in Chrome's remote debugging dialog");
+        assert_eq!(
+            b.status,
+            "[offline] Waiting for Chrome: click Allow in Chrome's remote debugging dialog"
+        );
+        let logged = b.logs.len();
+        b.set_bridge_hint("click Allow in Chrome's remote debugging dialog");
+        assert_eq!(
+            b.logs.len(),
+            logged,
+            "an unchanged hint is not logged again"
+        );
+        // Once connected, a hint never overwrites the lifecycle status.
+        b.set_bridge_hint("");
+        handle_handshake(&mut b, BridgeKind::Cdp);
+        let status = b.status.clone();
+        assert!(!status.starts_with("[offline]"), "{status}");
+        b.set_bridge_hint("Chrome found");
+        assert_eq!(b.status, status);
+    }
+
+    fn handle_handshake(b: &mut SharedBus, kind: BridgeKind) {
+        b.bridge_owner = Some(kind);
+        b.bridge_connected = true;
+        b.life.reset_requests();
+        b.reconcile();
+    }
+
+    #[test]
+    fn the_extension_may_claim_only_when_attach_is_not_trying() {
+        let mut b = bus_for("claim");
+        b.bridge_owner = None;
+        b.cdp_wanted = false;
+        assert!(b.native_may_claim());
+        b.cdp_wanted = true;
+        assert!(!b.native_may_claim(), "attach is the primary path");
+        b.cdp_wanted = false;
+        b.bridge_owner = Some(BridgeKind::Cdp);
+        assert!(!b.native_may_claim(), "never two bridges on one queue");
+        b.bridge_owner = Some(BridgeKind::Native);
+        assert!(!b.native_may_claim());
+        assert_eq!(BridgeKind::Cdp.label(), "attached to your Chrome");
+        assert_eq!(BridgeKind::Native.label(), "extension");
+    }
+
+    /// While the attach bridge owns Chrome, an authenticated extension connection is parked:
+    /// nothing it sends reaches the bus and nothing is drained to it, until attach lets go.
+    #[test]
+    fn ipc_hub_parks_the_extension_while_attach_owns_chrome() {
+        use std::net::{TcpListener, TcpStream};
+
+        let mut b = bus_for("park");
+        b.bridge_connected = false;
+        b.bridge_owner = Some(BridgeKind::Cdp);
+        b.outbound_frames
+            .push_back(serde_json::json!({ "type": "AUTH_PROBE" }));
+        let bus = Arc::new(Mutex::new(b));
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let token = hub_auth::generate_token().unwrap();
+        start_cockpit_ipc_hub(bus.clone(), port, Arc::new(token.clone()));
+        let mut s = (0..50)
+            .find_map(|_| {
+                TcpStream::connect(("127.0.0.1", port)).ok().or_else(|| {
+                    thread::sleep(Duration::from_millis(20));
+                    None
+                })
+            })
+            .expect("hub did not start");
+        s.write_all(
+            format!(
+                "{}\n{{\"type\":\"BRIDGE_HANDSHAKE\",\"roles\":[]}}\n",
+                hub_auth::auth_line(&token)
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(800));
+        {
+            let b = bus.lock().unwrap();
+            assert_eq!(b.bridge_owner, Some(BridgeKind::Cdp));
+            assert!(
+                b.status.is_empty(),
+                "parked handshake reached the bus: {}",
+                b.status
+            );
+            assert_eq!(
+                b.outbound_frames.len(),
+                1,
+                "frames were drained to a parked extension"
+            );
+        }
+        bus.lock().unwrap().bridge_owner = None;
+        let mut claimed = false;
+        for _ in 0..100 {
+            {
+                let b = bus.lock().unwrap();
+                if b.bridge_owner == Some(BridgeKind::Native)
+                    && b.logs
+                        .iter()
+                        .any(|l| l.text.contains("handshake established (extension)"))
+                {
+                    claimed = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(claimed, "the parked extension never took over");
+        assert!(bus.lock().unwrap().bridge_connected);
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut s).read_line(&mut line).unwrap();
+        assert!(
+            line.contains("AUTH_PROBE") || line.contains("SELECTOR_REGISTRY"),
+            "{line}"
+        );
+        // The extension disconnects: ownership is released for the attach bridge.
+        drop(s);
+        let mut released = false;
+        for _ in 0..150 {
+            if bus.lock().unwrap().bridge_owner.is_none() {
+                released = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(released, "a closed extension connection kept the queues");
     }
 
     /// The loopback hub must ignore anything that does not open with the session token:

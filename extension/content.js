@@ -766,7 +766,9 @@
     }
   });
 
-  setInterval(() => {
+  // One capture check. Under the CDP bridge the cockpit calls it through __dfTick (hidden tabs
+  // throttle timers); the extension path keeps the timer.
+  function captureTick() {
     if (!activeJob) return;
     const stopBtn = firstDeep(REG.stopButton);
     if (stopBtn) {
@@ -790,6 +792,10 @@
       stampHud(`PRIMED [${(completed.role || assignedRole).toUpperCase()}] | IDLE`, "primed");
       post({ type: "RESPONSE_CAPTURED", msgId: completed.msgId, role: completed.role || assignedRole, nodeId: completed.nodeId || "", content: text });
     }
+  }
+  window.__dfTick = captureTick;
+  setInterval(() => {
+    if (!window.__dfExternalTick) captureTick();
   }, 400);
 
   // A gate can appear mid-run (captcha after many prompts): report changes from any assigned tab.

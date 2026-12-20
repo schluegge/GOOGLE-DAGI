@@ -52,6 +52,7 @@ with the guard that would have caught it.
 | D3 | A secret is committed | Secret scanning and push protection are on; `.gitignore` covers keys, `.env` and per-machine identity files. | `apply-repo-settings.sh`, `.gitignore` |
 | D4 | `pull_request_target` runs untrusted code with secrets | The auto-merge workflow never checks out PR code and runs only `gh pr merge`. | `automerge.yml` |
 | D5 | The extension gains broad permissions | The consistency check rejects any host permission other than google.com, and any `key` in the committed manifest. | `check-consistency.mjs` |
+| D7 | The DevTools connection gives the cockpit full control of your everyday browser, signed-in accounts included | Loopback only (`ws://` on 127.0.0.1, checked); Chrome's own Allow dialog; only tabs the cockpit created are attached; content.js runs in an isolated world the page cannot reach; no remote port is opened (Chrome's switch, not `--remote-debugging-port`); no `Runtime.enable` or bindings (automation fingerprints); earlier runs' tabs are closed, nothing else | `cdp_bridge.rs`, `dagi_core::cdp`, holdout `browser-attach.feature` |
 | D6 | Errors are silently swallowed and failures go unseen | No empty `catch` in the extension, enforced by the consistency check. Expected failures go through `noteIgnored(where)`. | `check-consistency.mjs` |
 
 ## E. Things this repository cannot guard by itself

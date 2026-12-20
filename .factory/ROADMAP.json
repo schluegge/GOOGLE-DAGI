@@ -60,10 +60,22 @@
       ]
     },
     {
-      "id": "E3-browser-supervisor",
+      "id": "E3-attach-own-chrome",
+      "status": "done",
+      "summary": "The cockpit attaches to the user's own signed-in Chrome 144+ over the DevTools protocol (DevToolsActivePort after the one-time chrome://inspect switch), opens and drives only its own tabs, runs content.js in an isolated world and polls its outbox (no Runtime.enable, no bindings). Verified end to end against real Chromium in CI; the Windows approval dialog is unverified (A17). Gemini Notebook API checked and rejected for provisioning (A15).",
+      "acceptance": [
+        "browser-attach.feature",
+        "lifecycle.feature",
+        "notebooks.feature"
+      ]
+    },
+    {
+      "id": "E3b-remove-extension",
       "status": "planned",
-      "summary": "Cockpit-owned browser profile: Chrome for Testing with --load-extension (branded Chrome + one-time Load unpacked as fallback); auth probe; native host registered for all Chrome flavours.",
-      "acceptance": []
+      "summary": "Once attach works on the PC: delete extension/background.js, manifest, native host, registry keys and the hub; content.js stays as the page script.",
+      "acceptance": [
+        "browser-attach.feature"
+      ]
     },
     {
       "id": "E4-selector-self-heal",
@@ -83,11 +95,13 @@
     },
     {
       "id": "E6-work-intake",
-      "status": "planned",
-      "summary": "Intents from ROADMAP.json, agent-ready issues and supervisor findings (E9) instead of typed input.",
-      "acceptance": [],
+      "status": "done",
+      "summary": "Work intake: \"Pull next work\" claims the top item of one ranked queue (critical/high supervisor findings from .factory/FINDINGS.jsonl, then open agent-ready GitHub issues, then planned roadmap milestones whose dependencies are done, then medium/low findings), deduplicated by normalised title, and queues it for the architect like a typed intent. .factory/INTAKE.json holds the repo, token variable and a ledger: an item is claimed, done, back in the queue after a failed run, or escalated after 2 failed runs. Verified against a local recorded-response GitHub server; auto-chaining runs is not enabled (pacing is a needs-human decision).",
+      "acceptance": [
+        "intake.feature"
+      ],
       "reuse": [
-        "gh api (REST) or octocrab 0.55 (MIT OR Apache-2.0)"
+        "reqwest 0.13 (already in the graph through E5), GitHub REST issues endpoint"
       ]
     },
     {

@@ -16,6 +16,7 @@
 /.factory/last_compile_error.txt
 /.factory/extension_identity.json
 /.factory/hub.token
+/.factory/cdp_targets.json
 cockpit.log
 .build_sha256
 

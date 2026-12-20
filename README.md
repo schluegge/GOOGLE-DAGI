@@ -24,6 +24,10 @@ The tabs only think.
 - **Roles by node kind** (code, test, research, review, visual) and a reviewer verdict loop.
 - **Lessons:** an error that was healed once becomes a rule for the next run.
 - **An authenticated loopback hub** (per-session token): web pages cannot inject into the build loop.
+- **Your own Chrome, no extension (E3).** The cockpit attaches to your everyday, signed-in Chrome
+  over the DevTools protocol (127.0.0.1 only) after a one-time switch, opens its own tabs and
+  never touches the others. The page cannot see the bridge: content.js runs in an isolated
+  world, and `Runtime.enable` is never used.
 - **Self-booting swarm (E1, E2).** Once Chrome connects, the cockpit checks sign-in, reads the
   AI Mode page, creates and syncs each role's notebook (verified by reading it back) and primes
   the tabs. A closed tab is replaced on its own. It only stops for a person when Google shows a
@@ -60,12 +64,19 @@ What happens (idempotent, no admin rights except the one-time Build Tools instal
 3. The Visual Studio C++ Build Tools are installed with winget if they are missing. This shows a UAC prompt, downloads 3–6 GB and takes 10–30 minutes.
 4. rustup is reused if you have it, or installed on the build drive (SHA-256 checked). The compiler version pinned in `rust-toolchain.toml` is installed.
 5. `dagi-cockpit` is built. The first build takes 10–20 minutes and later runs skip it when the sources are unchanged. Compiler output streams live.
-6. The extension is deployed with a stable per-machine ID, the native messaging host is registered under `HKCU`, and the cockpit starts.
+6. Your Chrome version is checked (144 or newer is needed), the fallback extension is deployed with a stable per-machine ID and its native messaging host registered under `HKCU`, and the cockpit starts.
 
-Then, once only: open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**
-and choose the folder the installer prints. Make sure Chrome is signed in to Google. From then on
-the cockpit opens, provisions and primes the AI Mode tabs by itself; its status line shows the
-phase (`calibrating`, `provisioning`, `priming`, `ready`). Ctrl+P re-primes everything by hand.
+Then, once only, in your everyday Chrome (signed in to Google): open
+`chrome://inspect/#remote-debugging`, turn on **Allow remote debugging for this browser
+instance**, and click **Allow** when Chrome asks about the connection. From then on the cockpit
+opens its own window of AI Mode tabs, provisions notebooks and primes the tabs by itself; its
+status line shows the phase (`offline`, `calibrating`, `provisioning`, `priming`, `ready`) and,
+while offline, which one-time step is missing. Ctrl+P re-primes everything by hand. To attach to
+another Chrome profile folder, run the installer with `-ChromeUserDataDir <path>`.
+
+Fallback, only if attaching does not work on your PC: `chrome://extensions` → **Developer mode**
+→ **Load unpacked** → the folder the installer prints. The extension waits while Chrome can be
+attached, so the two never drive Chrome at the same time.
 
 If anything fails, the error (with the first and last lines of the compiler log) is copied to
 your clipboard and saved to `.factory/last_bootstrap_error.txt`. Paste it back to the agent.
@@ -73,11 +84,11 @@ your clipboard and saved to `.factory/last_bootstrap_error.txt`. Paste it back t
 ## Repository layout
 
 ```
-crates/dagi-core/    deterministic core (framing, packs, notebooks, selectors, lessons, hub auth)
-cockpit/             GPUI desktop app: DAG, scheduler, SQLite journal, IPC hub
-extension/           Chrome MV3 extension (background.js, content.js)
+crates/dagi-core/    deterministic core (framing, packs, notebooks, selectors, lessons, lifecycle, CDP attach, hub auth)
+cockpit/             GPUI desktop app: DAG, scheduler, SQLite journal, CDP attach bridge, IPC hub
+extension/           content.js + cdp_shim.js (page side of the attach bridge); fallback MV3 background.js
 bootstrap/           Windows installer
-tests/js/            contract test (Rust frames → background.js) and Playwright fixtures
+tests/js/            contract test (Rust frames → background.js), shim test and Playwright fixtures
 .factory/            durable project state: vision, roadmap, ledger, assumptions, holdouts
 tools/ci/            CI gates (spec-guard, mutation gate, consistency, issue filing)
 .github/             workflows, ruleset, templates

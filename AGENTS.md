@@ -15,6 +15,7 @@ gates, the holdout scenarios and the reviewer verdict.
 | Path | What lives there |
 |---|---|
 | `crates/dagi-core/` | Deterministic core: wire framing, attachment store, context/heal packs, notebooks, selector registry, lessons, recon, telemetry. No UI, no I/O beyond `.factory/`. |
+| `crates/dagi-api/` | E5 transport: Anthropic Messages (official `anthropic` SDK) and OpenAI-compatible endpoints behind one blocking port; `mock` feature for tests. |
 | `cockpit/` | GPUI desktop app (`dagi-cockpit`): scheduler, SQLite journal, IPC hub on `127.0.0.1`, native-messaging proxy. |
 | `extension/` | MV3 extension: `background.js` (frame reassembly, routing) and `content.js` (DOM automation). |
 | `bootstrap/` | Windows: `Get-GoogleDagi.ps1` (git + clone/update, then installs) and `Install-GoogleDagi.ps1` (toolchain, hash-gated build, extension identity, native host registration). |

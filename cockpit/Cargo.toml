@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 dagi-core = { path = "../crates/dagi-core" }
+dagi-api = { path = "../crates/dagi-api" }
 gpui-kit = "1.0.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util", "io-std"] }
 petgraph = "0.8"
@@ -36,6 +37,9 @@ tree-sitter-html = "0.23"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tracing-appender = "0.2"
+
+[dev-dependencies]
+dagi-api = { path = "../crates/dagi-api", features = ["mock"] }
 
 [lints]
 workspace = true

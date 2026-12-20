@@ -141,5 +141,5 @@ the person at the desk.
 | E2 | Provisioning planner (dagi-core), wire messages, `content.js` actuator, registry keys for the notebook UI | Done against fixtures. Live UI: needs INFRA-001 (A10) |
 | E3 | Browser supervisor: Chrome for Testing download and launch, profile ownership, auth probe, native-host keys | Launch logic: yes. Windows plus a live sign-in: needs the PC |
 | E4 | Selector self-heal with replay validation | Yes, with saved DOM fixtures |
-| E5 | `api` compute adapter behind the scheduler | Yes, with a recorded-response mock and a live key optional |
+| E5 | `api` compute adapter behind the scheduler | Done: `compute` and `dagi-api` unit tests, cockpit `api_route` tests, `api-adapter.test.mjs` against recorded-response mocks. Live key: optional (A12). Configuration: `docs/COMPUTE.md` |
 | E6 | Work intake from `ROADMAP.json` and `agent-ready` issues | Yes |

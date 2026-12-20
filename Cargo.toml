@@ -25,3 +25,7 @@ incremental = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Used by dist for the released Windows installer (same settings as release).
+[profile.dist]
+inherits = "release"

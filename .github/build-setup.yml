@@ -1,0 +1,12 @@
+- name: Toolchain from rust-toolchain.toml
+  shell: pwsh
+  run: |
+    rustup toolchain install
+- name: WiX v3 is on the runner
+  shell: pwsh
+  run: |
+    $FromEnv = $env:WIX -and (Test-Path -LiteralPath (Join-Path $env:WIX 'bin\candle.exe'))
+    if (-not $FromEnv -and -not (Get-Command 'candle.exe' -ErrorAction SilentlyContinue)) {
+      Write-Error 'WiX Toolset v3 (candle.exe) is missing from this runner image; the MSI cannot be built.'
+      exit 1
+    }

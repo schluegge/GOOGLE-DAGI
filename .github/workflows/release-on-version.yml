@@ -1,0 +1,44 @@
+name: release-on-version
+
+# Starts the dist release workflow (release.yml) once for every new workspace version that
+# lands on main, so bumping [workspace.package] version is the whole release process.
+# A tag pushed with GITHUB_TOKEN would not trigger another workflow; workflow_dispatch does.
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: release-on-version
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release the workspace version if it has no tag yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Unexpected workspace version '$version'"
+            exit 1
+          fi
+          tag="v$version"
+          if git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$tag" > /dev/null; then
+            echo "$tag is already released; nothing to do."
+            exit 0
+          fi
+          echo "Starting the release workflow for $tag"
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$tag"

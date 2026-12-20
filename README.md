@@ -35,7 +35,19 @@ The tabs only think.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md) and, for where this is heading (zero-touch operation), [docs/ENDGAME.md](docs/ENDGAME.md).
 
-## Quick start (Windows 10/11, PowerShell 7, Chrome)
+## Install (Windows 10/11, Chrome)
+
+Download `dagi-cockpit-x86_64-pc-windows-msvc.msi` from the
+[latest release](https://github.com/schluegge/GOOGLE-DAGI/releases/latest) and open it. It
+installs for your user only (no admin rights, no build tools, nothing to compile) and adds a
+**GOOGLE-DAGI Cockpit** shortcut to the Start menu and the desktop. The installer is not code
+signed yet, so SmartScreen asks first: **More info** → **Run anyway**. A newer MSI upgrades in
+place. Then do the one-time Chrome step described at the end of the quick start below. How
+releases are built: [docs/RELEASES.md](docs/RELEASES.md).
+
+To build from source instead (and get nightly self-updates from `main`), use the quick start.
+
+## Quick start from source (Windows 10/11, PowerShell 7, Chrome)
 
 `bootstrap/Get-GoogleDagi.ps1` is the only file you need. It installs git if it's missing,
 clones this public repository (no GitHub account or sign-in needed) and runs the installer.

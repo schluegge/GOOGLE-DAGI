@@ -1,0 +1,162 @@
+<?xml version='1.0' encoding='windows-1252'?>
+<!--
+  Derived from the cargo-wix template, Copyright (C) 2017 Christopher R. Field,
+  licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+
+  GOOGLE-DAGI changes (dist allow-dirty = ["msi"], so `dist generate` leaves this file alone):
+  - Per-user install into %LOCALAPPDATA%\Programs\GOOGLE-DAGI: no administrator rights, no
+    UAC prompt, nothing written under Program Files.
+  - Start menu and desktop shortcuts that open the cockpit on a workspace folder in
+    %LOCALAPPDATA%\GOOGLE-DAGI\workspace (the cockpit creates it on first start).
+  - The fallback Chrome extension files are installed next to the cockpit.
+  Per-user components keep an HKCU value as their key path (ICE38) and remove their folders on
+  uninstall (ICE64). UpgradeCode must never change: it is how a newer MSI replaces an older one.
+
+  Variables set by dist (cargo-wix): Version, CargoTargetBinDir, TargetTriple, CargoProfile.
+-->
+
+<Wix xmlns='http://schemas.microsoft.com/wix/2006/wi'>
+
+    <Product
+        Id='*'
+        Name='GOOGLE-DAGI Cockpit'
+        UpgradeCode='D0A904A3-AF8F-4553-A168-D8DCE5D64BEF'
+        Manufacturer='GOOGLE-DAGI contributors'
+        Language='1033'
+        Codepage='1252'
+        Version='$(var.Version)'>
+
+        <Package Id='*'
+            Keywords='Installer'
+            Description='GOOGLE-DAGI cockpit: local control plane that drives AI Mode tabs in your own Chrome. Not affiliated with Google.'
+            Manufacturer='GOOGLE-DAGI contributors'
+            InstallerVersion='500'
+            Languages='1033'
+            Compressed='yes'
+            InstallScope='perUser'
+            InstallPrivileges='limited'
+            SummaryCodepage='1252'
+            />
+
+        <MajorUpgrade
+            Schedule='afterInstallInitialize'
+            DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
+
+        <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
+        <Property Id='DiskPrompt' Value='GOOGLE-DAGI Cockpit Installation'/>
+
+        <Directory Id='TARGETDIR' Name='SourceDir'>
+            <Directory Id='LocalAppDataFolder'>
+                <Directory Id='UserPrograms' Name='Programs'>
+                    <Directory Id='APPLICATIONFOLDER' Name='GOOGLE-DAGI'>
+                        <Directory Id='Bin' Name='bin'>
+                            <Component Id='binary0' Guid='061AA15C-6D55-4586-864C-312855AE08DE'>
+                                <RegistryValue Root='HKCU' Key='Software\GOOGLE-DAGI\Cockpit' Name='Binary' Type='string' Value='[Bin]dagi-cockpit.exe' KeyPath='yes'/>
+                                <File Id='exe0' Name='dagi-cockpit.exe' DiskId='1' Source='$(var.CargoTargetBinDir)\dagi-cockpit.exe'/>
+                                <RemoveFolder Id='RemoveBin' On='uninstall'/>
+                                <RemoveFolder Id='RemoveApplicationFolder' Directory='APPLICATIONFOLDER' On='uninstall'/>
+                                <RemoveFolder Id='RemoveUserPrograms' Directory='UserPrograms' On='uninstall'/>
+                            </Component>
+                            <Component Id='Path' Guid='670EF3C6-BAC4-434F-A314-FEE2E991AEC9'>
+                                <RegistryValue Root='HKCU' Key='Software\GOOGLE-DAGI\Cockpit' Name='Path' Type='integer' Value='1' KeyPath='yes'/>
+                                <Environment Id='PATH' Name='PATH' Value='[Bin]' Permanent='no' Part='last' Action='set' System='no'/>
+                            </Component>
+                        </Directory>
+                        <Directory Id='ExtensionDir' Name='extension'>
+                            <Component Id='Extension' Guid='F96B1E19-A851-418F-A844-BE414650B970'>
+                                <RegistryValue Root='HKCU' Key='Software\GOOGLE-DAGI\Cockpit' Name='Extension' Type='string' Value='[ExtensionDir]' KeyPath='yes'/>
+                                <File Id='ExtManifest' Name='manifest.json' DiskId='1' Source='$(sys.SOURCEFILEDIR)..\..\extension\manifest.json'/>
+                                <File Id='ExtBackground' Name='background.js' DiskId='1' Source='$(sys.SOURCEFILEDIR)..\..\extension\background.js'/>
+                                <File Id='ExtContent' Name='content.js' DiskId='1' Source='$(sys.SOURCEFILEDIR)..\..\extension\content.js'/>
+                                <File Id='ExtCdpShim' Name='cdp_shim.js' DiskId='1' Source='$(sys.SOURCEFILEDIR)..\..\extension\cdp_shim.js'/>
+                                <RemoveFolder Id='RemoveExtensionDir' On='uninstall'/>
+                            </Component>
+                        </Directory>
+                    </Directory>
+                </Directory>
+                <!-- Workspace root only; the cockpit writes .factory\ inside it and uninstall leaves it. -->
+                <Directory Id='DataRoot' Name='GOOGLE-DAGI'>
+                    <Directory Id='WORKSPACEFOLDER' Name='workspace'/>
+                </Directory>
+            </Directory>
+            <Directory Id='ProgramMenuFolder'>
+                <Directory Id='ProgramMenuDir' Name='GOOGLE-DAGI'/>
+            </Directory>
+            <Directory Id='DesktopFolder'/>
+        </Directory>
+
+        <DirectoryRef Id='ProgramMenuDir'>
+            <Component Id='StartMenuShortcut' Guid='71DE46A6-B8FD-4CB7-B80A-148D5E700B7D'>
+                <Shortcut Id='StartMenuCockpit'
+                    Name='GOOGLE-DAGI Cockpit'
+                    Description='Open the GOOGLE-DAGI cockpit'
+                    Target='[#exe0]'
+                    Arguments='"[WORKSPACEFOLDER]"'
+                    WorkingDirectory='WORKSPACEFOLDER'/>
+                <CreateFolder Directory='WORKSPACEFOLDER'/>
+                <!-- Removed on uninstall only when empty, so a used workspace stays. -->
+                <RemoveFolder Id='RemoveWorkspaceFolder' Directory='WORKSPACEFOLDER' On='uninstall'/>
+                <RemoveFolder Id='RemoveDataRoot' Directory='DataRoot' On='uninstall'/>
+                <RemoveFolder Id='RemoveProgramMenuDir' On='uninstall'/>
+                <RegistryValue Root='HKCU' Key='Software\GOOGLE-DAGI\Cockpit' Name='StartMenuShortcut' Type='integer' Value='1' KeyPath='yes'/>
+            </Component>
+        </DirectoryRef>
+
+        <DirectoryRef Id='DesktopFolder'>
+            <Component Id='DesktopShortcut' Guid='DE65D04A-4DDA-4664-B6F0-359F643C76CB'>
+                <Shortcut Id='DesktopCockpit'
+                    Name='GOOGLE-DAGI Cockpit'
+                    Description='Open the GOOGLE-DAGI cockpit'
+                    Target='[#exe0]'
+                    Arguments='"[WORKSPACEFOLDER]"'
+                    WorkingDirectory='WORKSPACEFOLDER'/>
+                <RegistryValue Root='HKCU' Key='Software\GOOGLE-DAGI\Cockpit' Name='DesktopShortcut' Type='integer' Value='1' KeyPath='yes'/>
+            </Component>
+        </DirectoryRef>
+
+        <Feature
+            Id='Binaries'
+            Title='Cockpit'
+            Description='The cockpit, its Start menu shortcut and the fallback Chrome extension files.'
+            Level='1'
+            ConfigurableDirectory='APPLICATIONFOLDER'
+            AllowAdvertise='no'
+            Display='expand'
+            Absent='disallow'>
+            <ComponentRef Id='binary0'/>
+            <ComponentRef Id='Extension'/>
+            <ComponentRef Id='StartMenuShortcut'/>
+
+            <Feature
+                Id='Desktop'
+                Title='Desktop shortcut'
+                Description='Put a GOOGLE-DAGI Cockpit shortcut on the desktop.'
+                Level='1'
+                Absent='allow'>
+                <ComponentRef Id='DesktopShortcut'/>
+            </Feature>
+
+            <Feature
+                Id='Environment'
+                Title='PATH Environment Variable'
+                Description='Add dagi-cockpit to your PATH, so a terminal or an MCP client can start it (for example dagi-cockpit --mcp).'
+                Level='1'
+                Absent='allow'>
+                <ComponentRef Id='Path'/>
+            </Feature>
+        </Feature>
+
+        <SetProperty Id='ARPINSTALLLOCATION' Value='[APPLICATIONFOLDER]' After='CostFinalize'/>
+        <Property Id='ARPHELPLINK' Value='https://github.com/schluegge/GOOGLE-DAGI'/>
+        <Property Id='ARPURLINFOABOUT' Value='https://github.com/schluegge/GOOGLE-DAGI'/>
+
+        <UI>
+            <UIRef Id='WixUI_FeatureTree'/>
+            <!-- No EULA page: skip straight from the welcome page to the feature choice. -->
+            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='CustomizeDlg' Order='99'>1</Publish>
+            <Publish Dialog='CustomizeDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='99'>1</Publish>
+        </UI>
+
+    </Product>
+
+</Wix>

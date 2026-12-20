@@ -1,4 +1,6 @@
-use dagi_core::{hub_auth, swarm_ext};
+mod api_route;
+
+use dagi_core::{compute::ComputeConfig, hub_auth, swarm_ext};
 use gpui_kit::component::{
     badge::Badge,
     button::{Button, ButtonVariants as _},
@@ -238,6 +240,8 @@ struct CanvasTabSlot {
     primed: bool,
     canvas_armed: bool,
     busy_node: Option<String>,
+    /// E5: endpoint name when this slot is an API worker (no tab, no priming).
+    api: Option<String>,
 }
 
 #[derive(Clone)]
@@ -574,6 +578,8 @@ struct SharedBus {
     logs: Vec<TelemetryLine>,
     status: String,
     last_checkpoint: Option<String>,
+    /// E5 API adapter state (`api_route`).
+    api: api_route::ApiState,
 }
 
 impl SharedBus {
@@ -611,10 +617,16 @@ impl SharedBus {
     fn stage_attachments(
         &mut self,
         msg_id: &str,
+        role: &str,
         compact_prompt: &str,
         fresh_thread: bool,
         files: Vec<(String, String)>,
     ) {
+        // An API worker gets the packs inline in its request instead of as attachment frames.
+        if self.is_api_worker(role) {
+            self.api_stage(msg_id, compact_prompt, fresh_thread, files);
+            return;
+        }
         let mut blobs = Vec::new();
         let mut failure: Option<String> = None;
         match self.attachments.as_ref() {
@@ -708,9 +720,11 @@ impl SharedBus {
 
     fn snapshot(&self, now_ms: u64) -> Snapshot {
         let life = &self.life;
+        // API workers have no tab to open, prime or provision a notebook for.
         let pool: Vec<(String, bool)> = self
             .workers
             .iter()
+            .filter(|(_, w)| w.api.is_none())
             .map(|(k, w)| (k.clone(), w.primed))
             .collect();
         let needs_sync = provision::needed_slugs(pool.iter().map(|(r, _)| r.as_str()))
@@ -1193,15 +1207,19 @@ impl SharedBus {
     }
 
     fn schedule_ready_dag_nodes(&mut self) {
-        if matches!(self.life.phase, Phase::HumanGate | Phase::AuthRequired) {
-            return;
-        }
+        // A human gate or a sign-out pauses the tabs; API workers are outside the browser.
+        let tabs_paused = matches!(self.life.phase, Phase::HumanGate | Phase::AuthRequired);
         let mut idle_workers: Vec<String> = self
             .workers
             .values()
             // Only primed tabs take work: the lifecycle primes the rest, and a node sent to an
-            // unprimed tab would race that prime.
-            .filter(|w| w.role != "architect" && w.primed && w.busy_node.is_none())
+            // unprimed tab would race that prime. A disabled API worker is unprimed.
+            .filter(|w| {
+                w.role != "architect"
+                    && w.primed
+                    && w.busy_node.is_none()
+                    && (!tabs_paused || w.api.is_some())
+            })
             .map(|w| w.worker_id.clone())
             .collect();
 
@@ -1210,7 +1228,7 @@ impl SharedBus {
         }
 
         let mut scheduled_events = Vec::new();
-        let mut staged_packs: Vec<(String, String, String, String)> = Vec::new();
+        let mut staged_packs: Vec<(String, String, String, String, String)> = Vec::new();
         let holdouts = self.holdout_scenarios();
         let topo = self.topo_order.clone();
         let run_id = self.current_run_id.clone();
@@ -1335,7 +1353,7 @@ impl SharedBus {
                     &holdouts,
                 );
                 let compact = packs::compact_node_prompt(&node.id, &node.target_file, &pack_name);
-                staged_packs.push((msg_id.clone(), compact, pack_name, pack));
+                staged_packs.push((msg_id.clone(), wid.clone(), compact, pack_name, pack));
                 self.outbound_queue.push_back(OutboundBridgeMsg {
                     msg_type: "DISPATCH_PROMPT".into(),
                     msg_id,
@@ -1354,8 +1372,8 @@ impl SharedBus {
 
         // Same lock scope as the DISPATCH_PROMPTs above, and frames drain first, so every
         // attachment reaches the extension before its dispatch.
-        for (msg_id, compact, pack_name, pack) in staged_packs {
-            self.stage_attachments(&msg_id, &compact, true, vec![(pack_name, pack)]);
+        for (msg_id, wid, compact, pack_name, pack) in staged_packs {
+            self.stage_attachments(&msg_id, &wid, &compact, true, vec![(pack_name, pack)]);
         }
 
         if !scheduled_events.is_empty() {
@@ -1663,7 +1681,7 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
             // The extension reports the roles it still holds primed tabs for; after a service
             // worker restart that list is empty and every tab is re-primed.
             for (role, w) in b.workers.iter_mut() {
-                if !msg.roles.contains(role) {
+                if w.api.is_none() && !msg.roles.contains(role) {
                     w.primed = false;
                     w.canvas_armed = false;
                 }
@@ -2029,6 +2047,7 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
                             // Heals stay in the same thread (fresh_thread = false) so the model sees its own attempt.
                             b.stage_attachments(
                                 &heal_msg_id,
+                                &wid,
                                 &heal_compact,
                                 false,
                                 vec![(heal_name, heal_pack)],
@@ -2336,7 +2355,7 @@ fn start_cockpit_ipc_hub(bus: Arc<Mutex<SharedBus>>, bridge_port: u16, token: Ar
                     thread::sleep(Duration::from_millis(60));
                     let next_msg = {
                         let mut b = bus_conn.lock().unwrap();
-                        b.outbound_queue.pop_front()
+                        b.pop_bridge_msg()
                     };
                     if let Some(msg) = next_msg {
                         if let Ok(json_line) = serde_json::to_string(&msg) {
@@ -2509,6 +2528,7 @@ impl CockpitView {
         let arch_compact = packs::compact_architect_prompt(worker_count, &raw, "REPO_MAP.md");
         b.stage_attachments(
             &arch_msg_id,
+            "architect",
             &arch_compact,
             true,
             vec![("REPO_MAP.md".into(), repo_map)],
@@ -2819,16 +2839,22 @@ impl Render for CockpitView {
                     .overflow_y_scrollbar()
                     .gap(px(8.0))
                     .children(workers.iter().map(|w| {
-                        let status_tag = if w.primed {
-                            if w.role == "architect" {
-                                "PRIMED | ARCHITECT READY"
-                            } else if w.canvas_armed {
-                                "PRIMED | CANVAS AUTO-ARMED"
+                        let status_tag = if let Some(ep) = &w.api {
+                            if w.primed {
+                                format!("API | {ep}")
                             } else {
-                                "PRIMED | CANVAS ON-DEMAND"
+                                format!("API DISABLED | {ep} (see log)")
+                            }
+                        } else if w.primed {
+                            if w.role == "architect" {
+                                "PRIMED | ARCHITECT READY".to_string()
+                            } else if w.canvas_armed {
+                                "PRIMED | CANVAS AUTO-ARMED".to_string()
+                            } else {
+                                "PRIMED | CANVAS ON-DEMAND".to_string()
                             }
                         } else {
-                            "UNPRIMED — CLICK 'PRIME AI MODE + CANVAS TABS'"
+                            "UNPRIMED — CLICK 'PRIME AI MODE + CANVAS TABS'".to_string()
                         };
                         div()
                             .flex()
@@ -3105,6 +3131,7 @@ fn main() {
             primed: false,
             canvas_armed: false,
             busy_node: None,
+            api: None,
         },
     );
     for idx in 1..=worker_tabs.max(1) {
@@ -3117,9 +3144,32 @@ fn main() {
                 primed: false,
                 canvas_armed: false,
                 busy_node: None,
+                api: None,
             },
         );
     }
+
+    // E5: optional API workers from .factory/COMPUTE.json. A broken file is reported and ignored,
+    // so the browser swarm still starts.
+    let (compute_config, compute_note) =
+        match ComputeConfig::load(&ws) {
+            Ok(Some(cfg)) => {
+                api_route::install_api_workers(&mut workers, &cfg);
+                let note =
+                    (
+                        "OK",
+                        format!(
+                    "API adapter: {} worker(s){} on {} endpoint(s) from .factory/COMPUTE.json",
+                    cfg.workers.len(),
+                    if cfg.architect.is_some() { " + architect" } else { "" },
+                    cfg.endpoints.len()
+                ),
+                    );
+                (Some(cfg), Some(note))
+            }
+            Ok(None) => (None, None),
+            Err(e) => (None, Some(("ERR", format!("API adapter off: {e}")))),
+        };
 
     let project_name = ws
         .canonicalize()
@@ -3168,7 +3218,11 @@ fn main() {
         status: "[offline] Waiting for the Chrome extension; tabs open and prime by themselves"
             .into(),
         last_checkpoint: None,
+        api: api_route::ApiState::new(compute_config),
     };
+    if let Some((level, text)) = compute_note {
+        initial_bus.log(level, text);
+    }
 
     initial_bus.restore_from_sqlite_journal();
     let drift = initial_bus.notebooks.drift_summary();
@@ -3187,6 +3241,7 @@ fn main() {
     let bus = Arc::new(Mutex::new(initial_bus));
 
     start_lifecycle_ticker(bus.clone());
+    api_route::start_api_pump(bus.clone());
     match hub_token {
         Ok(token) => start_cockpit_ipc_hub(bus.clone(), bridge_port, Arc::new(token)),
         // Without a token the hub would accept anyone on this machine, so it stays off.
@@ -3221,7 +3276,7 @@ fn main() {
 mod v14_wiring_tests {
     use super::*;
 
-    fn bus_for(tag: &str) -> SharedBus {
+    pub(crate) fn bus_for(tag: &str) -> SharedBus {
         let ws = std::env::temp_dir().join(format!("df-v14-wiring-{}-{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&ws);
         fs::create_dir_all(ws.join(".factory").join("holdout_scenarios")).unwrap();
@@ -3244,6 +3299,7 @@ mod v14_wiring_tests {
                     primed: true,
                     canvas_armed: true,
                     busy_node: None,
+                    api: None,
                 },
             );
         }
@@ -3273,6 +3329,7 @@ mod v14_wiring_tests {
             logs: Vec::new(),
             status: String::new(),
             last_checkpoint: None,
+            api: api_route::ApiState::default(),
         }
     }
 

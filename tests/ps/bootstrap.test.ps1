@@ -212,6 +212,27 @@ try {
     $Out = & $Pwsh -NoProfile -File $Installer -RepoRoot (Join-Path $Tmp 'no-such-repo') -NoLaunch *> $null
     Assert-True ($LASTEXITCODE -eq 1) 'installer run as a file exits 1 on failure'
 
+    # Self-acquisition: the installer can clone or update the repository on its own.
+    $PwshPath = Get-PwshPath
+    Assert-True ((Test-Path -LiteralPath $PwshPath) -and [IO.Path]::GetFileNameWithoutExtension($PwshPath) -eq 'pwsh') "pwsh executable resolved ($PwshPath)"
+    $DefaultSrc = Get-DefaultSourceDir
+    Assert-True (($DefaultSrc -replace '\\', '/') -match '/DarkFactoryBuild/src/GOOGLE-DAGI$') "default source dir ($DefaultSrc)"
+    if (Get-Command 'git' -ErrorAction SilentlyContinue) {
+        $Bare = Join-Path $Tmp 'remote.git'
+        & git clone -q --bare $RepoRoot $Bare 2>$null
+        $CloneDir = Join-Path $Tmp 'src/GOOGLE-DAGI'
+        $First = Sync-SourceClone -RepoUrl $Bare -SourceDir $CloneDir 6>$null
+        Assert-True ($First -is [string] -and (Test-RepoRoot -Path $First)) "fresh clone returns one clean path ($First)"
+        $Second = Sync-SourceClone -RepoUrl $Bare -SourceDir $CloneDir 6>$null
+        Assert-True ($Second -is [string] -and $Second -eq $First) 'second run updates the same clone without polluting the result'
+        $Squatter = Join-Path $Tmp 'occupied'
+        New-Item -ItemType Directory -Path $Squatter | Out-Null
+        [IO.File]::WriteAllText((Join-Path $Squatter 'notes.txt'), 'mine', $Utf8NoBom)
+        $Threw = $false
+        try { $null = Sync-SourceClone -RepoUrl $Bare -SourceDir $Squatter 6>$null } catch { $Threw = $_.Exception.Message -match 'not empty' }
+        Assert-True $Threw 'a non-empty folder that is not a clone is never overwritten'
+    }
+
     # Drive probing never throws and returns plain paths.
     $Drives = @(Get-FixedDataDrive -MinFree 1)
     Assert-True (@($Drives | Where-Object { $_ -isnot [string] }).Count -eq 0) 'fixed-drive probe returns strings'

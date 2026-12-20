@@ -58,6 +58,34 @@ After the first run, update and rebuild with:
 pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Get-GoogleDagi.ps1"
 ```
 
+### Hands-off updates (no GitHub Actions needed)
+
+Run it once more with two switches and you never have to type it again:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Get-GoogleDagi.ps1" -InstallShortcut -RegisterNightlyUpdate
+```
+
+- **GOOGLE-DAGI shortcut** (Start menu and desktop): pulls `main`, rebuilds only when the sources
+  changed, runs the checks, then starts the cockpit. Offline it just starts the current build.
+- **Last good build**: a new build replaces the running one only after it compiled and passed the
+  checks (`-Checks Quick`, the default, tests the core crates; `Full` tests the whole workspace;
+  `None` skips them). If it fails, the error goes to your clipboard and the previous build starts.
+  Sources that already failed are not rebuilt on every click; the next commit (or `-ForceRebuild`)
+  tries again. Builds live in `<drive>:\DarkFactoryBuild\google-dagi\builds` (the newest 3 are kept,
+  `-KeepBuilds` changes that), so a running cockpit never blocks an update.
+- **Nightly update**: Task Scheduler runs the same update daily at 03:00 (`-NightlyAt 05:30` to
+  change it), as you and without admin rights, in a minimized window, without starting the cockpit,
+  so the next start is instant. It runs while you are signed in and catches up at the next sign-in
+  if the PC was off. `-UnregisterNightlyUpdate` removes it.
+- **Your PC as the release server**: `-PublishRelease` zips the checked build (cockpit, fallback
+  extension, bootstrap scripts, `BUILD.json`) with a SHA-256 file and uploads it with the GitHub CLI
+  as release `v<version>-g<commit>`. It needs `winget install --id GitHub.cli -e` and `gh auth login`
+  once, a clean clone, and a pushed commit. Add it next to `-RegisterNightlyUpdate` to publish nightly.
+
+Exit codes: 0 ready, 1 failed with nothing to start, 2 running on the last good build because the
+update failed (Task Scheduler shows this as a failed run).
+
 What happens (idempotent, no admin rights except the one-time Build Tools install):
 1. The source is cloned to `<drive>:\DarkFactoryBuild\src\GOOGLE-DAGI` on your largest fixed non-system drive.
 2. Build output and temp files go to `<drive>:\DarkFactoryBuild\google-dagi`.

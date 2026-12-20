@@ -33,7 +33,19 @@ param(
     [string]$RepoRoot = '',
     [string]$RepoUrl = 'https://github.com/schluegge/GOOGLE-DAGI.git',
     # Chrome user-data folder to attach to (default: the everyday profile root).
-    [string]$ChromeUserDataDir = ''
+    [string]$ChromeUserDataDir = '',
+    # Tests a new build must pass before it replaces the last good one.
+    [ValidateSet('Quick', 'Full', 'None')][string]$Checks = 'Quick',
+    # Promoted builds kept under <build root>\builds (the newest is the one that runs).
+    [ValidateRange(1, 20)][int]$KeepBuilds = 3,
+    # Daily Task Scheduler run (as you, no admin) that updates and rebuilds without launching.
+    [switch]$RegisterNightlyUpdate,
+    [ValidatePattern('^([01]\d|2[0-3]):[0-5]\d$')][string]$NightlyAt = '03:00',
+    [switch]$UnregisterNightlyUpdate,
+    # Start menu and desktop entries that update (when online) and then start the cockpit.
+    [switch]$InstallShortcut,
+    # Zip the checked build and upload it as a GitHub release with the GitHub CLI.
+    [switch]$PublishRelease
 )
 
 Set-StrictMode -Version Latest
@@ -422,6 +434,273 @@ function Get-ExtensionIdentity {
     }
 }
 
+function Get-CheckArgumentList {
+    # Tests that must pass before a new build replaces the last good one. --release reuses the
+    # dependencies the release build just compiled. Quick skips the GPUI crate (the slowest to build).
+    param([Parameter(Mandatory)][ValidateSet('Quick', 'Full', 'None')][string]$Checks)
+    switch ($Checks) {
+        'Quick' { return , @('test', '--release', '--locked', '-p', 'dagi-core', '-p', 'dagi-api', '-p', 'dagi-mcp') }
+        'Full' { return , @('test', '--release', '--locked', '--workspace') }
+        default { return , @() }
+    }
+}
+
+function Get-HeadCommit {
+    param([Parameter(Mandatory)][string]$RepoRoot)
+    if (-not (Get-Command 'git' -ErrorAction SilentlyContinue)) { return '' }
+    $Sha = & git -C $RepoRoot rev-parse HEAD 2>$null
+    if ($LASTEXITCODE -ne 0 -or "$Sha" -notmatch '^[0-9a-f]{40}$') { return '' }
+    return "$Sha"
+}
+
+function Get-CurrentCockpitBuild {
+    # The promoted (last good) build, or $null when there is none or its exe has gone.
+    param([Parameter(Mandatory)][string]$BuildsDir)
+    $Pointer = Join-Path $BuildsDir 'current.json'
+    if (-not (Test-Path -LiteralPath $Pointer)) { return $null }
+    try {
+        $Record = Get-Content -LiteralPath $Pointer -Raw | ConvertFrom-Json -AsHashtable
+    } catch {
+        Write-Warning "Ignoring unreadable $Pointer ($($_.Exception.Message))."
+        return $null
+    }
+    if ($Record -isnot [hashtable] -or -not $Record['id'] -or -not $Record['hash']) { return $null }
+    $Exe = Join-Path (Join-Path $BuildsDir $Record['id']) $Record['exeName']
+    if (-not (Test-Path -LiteralPath $Exe)) { return $null }
+    $Record['exe'] = $Exe
+    return $Record
+}
+
+function Publish-CockpitBuild {
+    # Copies a freshly built and checked exe into builds\<id>\ and points current.json at it.
+    # The cockpit always runs from that copy, so a running cockpit never locks cargo's output and a
+    # later failed build never touches it. Older builds beyond -Keep are removed when not in use.
+    param(
+        [Parameter(Mandatory)][string]$SourceExe,
+        [Parameter(Mandatory)][string]$BuildsDir,
+        [Parameter(Mandatory)][string]$BuildHash,
+        [AllowEmptyString()][string]$Commit = '',
+        [string]$Checks = 'None',
+        [ValidateRange(1, 20)][int]$Keep = 3
+    )
+    $Short = if ($Commit.Length -ge 7) { $Commit.Substring(0, 7) } else { $BuildHash.Substring(0, 7) }
+    $Id = '{0}-{1}' -f (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmssfff'), $Short
+    $Dir = Join-Path $BuildsDir $Id
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    $ExeName = Split-Path -Path $SourceExe -Leaf
+    Copy-Item -LiteralPath $SourceExe -Destination (Join-Path $Dir $ExeName) -Force
+    $Record = [ordered]@{
+        id      = $Id
+        exeName = $ExeName
+        commit  = $Commit
+        hash    = $BuildHash
+        checks  = $Checks
+        builtAt = (Get-Date).ToUniversalTime().ToString('o')
+    }
+    # Write the pointer through a temporary file so a crash never leaves half a JSON document.
+    $Pointer = Join-Path $BuildsDir 'current.json'
+    Write-Utf8LfText -Path "$Pointer.tmp" -Content ($Record | ConvertTo-Json)
+    Move-Item -LiteralPath "$Pointer.tmp" -Destination $Pointer -Force
+    $Old = @(Get-ChildItem -LiteralPath $BuildsDir -Directory | Where-Object { $_.Name -ne $Id } | Sort-Object Name -Descending | Select-Object -Skip ($Keep - 1))
+    foreach ($OldDir in $Old) {
+        try {
+            Remove-Item -LiteralPath $OldDir.FullName -Recurse -Force
+        } catch {
+            Write-Verbose "Keeping $($OldDir.FullName) for now (in use): $($_.Exception.Message)"
+        }
+    }
+    return Get-CurrentCockpitBuild -BuildsDir $BuildsDir
+}
+
+function Enter-UpdateLock {
+    # One update at a time (the nightly task and a shortcut click can overlap). Returns the open
+    # lock file, or $null when another run holds it. Windows releases it if the process dies.
+    param([Parameter(Mandatory)][string]$Path)
+    try {
+        return [System.IO.File]::Open($Path, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch [System.IO.IOException] {
+        Write-Verbose "Update lock busy: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function ConvertTo-CommandLineArgument {
+    # Quotes one argument for a Windows command line (shortcut or scheduled task). A trailing
+    # backslash would escape the closing quote, so it is dropped from paths.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Value)
+    if ($Value -match '^[A-Za-z0-9_\-.:\\/=]+$') { return $Value }
+    return '"' + $Value.TrimEnd('\') + '"'
+}
+
+function Get-LauncherOptionList {
+    # The options a shortcut or the nightly task passes on to Get-GoogleDagi.ps1, as plain tokens.
+    param(
+        [AllowEmptyString()][string]$Workspace = '',
+        [int]$WorkerTabs = 3,
+        [int]$BridgePort = 49222,
+        [string]$Checks = 'Quick',
+        [AllowEmptyString()][string]$ChromeUserDataDir = '',
+        [switch]$DisableShadowGit,
+        [switch]$PublishRelease
+    )
+    $Options = [System.Collections.Generic.List[string]]::new()
+    if ($Workspace) { $Options.AddRange([string[]]@('-Workspace', $Workspace)) }
+    $Options.AddRange([string[]]@('-WorkerTabs', "$WorkerTabs", '-BridgePort', "$BridgePort", '-Checks', $Checks))
+    if ($ChromeUserDataDir) { $Options.AddRange([string[]]@('-ChromeUserDataDir', $ChromeUserDataDir)) }
+    if ($DisableShadowGit) { $Options.Add('-DisableShadowGit') }
+    if ($PublishRelease) { $Options.Add('-PublishRelease') }
+    return , $Options.ToArray()
+}
+
+function Get-LauncherArgumentString {
+    # pwsh arguments that run the clone's own Get-GoogleDagi.ps1: it pulls first, so the newest
+    # launcher and installer always run. -WindowStyle Minimized keeps the window visible.
+    param(
+        [Parameter(Mandatory)][string]$SourceDir,
+        [AllowEmptyCollection()][string[]]$Options = @(),
+        [switch]$Minimized
+    )
+    # Path.Combine, not Join-Path: Join-Path fails for a drive that is not mounted right now.
+    $Getter = [System.IO.Path]::Combine($SourceDir, 'bootstrap', 'Get-GoogleDagi.ps1')
+    $Tokens = [System.Collections.Generic.List[string]]::new()
+    $Tokens.AddRange([string[]]@('-NoProfile', '-ExecutionPolicy', 'Bypass'))
+    if ($Minimized) { $Tokens.AddRange([string[]]@('-WindowStyle', 'Minimized')) }
+    $Tokens.AddRange([string[]]@('-File', $Getter, '-SourceDir', $SourceDir))
+    foreach ($Option in $Options) { $Tokens.Add($Option) }
+    return (($Tokens | ForEach-Object { ConvertTo-CommandLineArgument -Value $_ }) -join ' ')
+}
+
+function Get-NightlyTaskName { return 'GOOGLE-DAGI nightly update' }
+
+function Register-NightlyUpdateTask {
+    # Runs as the signed-in user with a standard (non-elevated) token: no admin rights and no stored
+    # password, and git keeps using the user's own GitHub sign-in. Runs only while signed in;
+    # -StartWhenAvailable catches up on a missed night at the next sign-in.
+    param(
+        [Parameter(Mandatory)][string]$Pwsh,
+        [Parameter(Mandatory)][string]$SourceDir,
+        [Parameter(Mandatory)][string]$At,
+        [AllowEmptyCollection()][string[]]$Options = @()
+    )
+    $Arguments = Get-LauncherArgumentString -SourceDir $SourceDir -Options (@($Options) + '-NoLaunch') -Minimized
+    $Action = New-ScheduledTaskAction -Execute $Pwsh -Argument $Arguments -WorkingDirectory $SourceDir
+    $Trigger = New-ScheduledTaskTrigger -Daily -At ([datetime]::ParseExact($At, 'HH:mm', [Globalization.CultureInfo]::InvariantCulture))
+    $Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 4)
+    $Principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+    $null = Register-ScheduledTask -TaskName (Get-NightlyTaskName) -Description 'Pulls GOOGLE-DAGI, rebuilds when the source changed, runs the checks and keeps the last good build.' -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force
+}
+
+function Unregister-NightlyUpdateTask {
+    $Task = Get-ScheduledTask -TaskName (Get-NightlyTaskName) -ErrorAction SilentlyContinue
+    if ($Task) { Unregister-ScheduledTask -TaskName (Get-NightlyTaskName) -Confirm:$false }
+    return [bool]$Task
+}
+
+function Install-LauncherShortcut {
+    # A Start menu and desktop entry that updates (when online) and then starts the cockpit.
+    param(
+        [Parameter(Mandatory)][string]$Pwsh,
+        [Parameter(Mandatory)][string]$SourceDir,
+        [AllowEmptyCollection()][string[]]$Options = @()
+    )
+    $Shell = New-Object -ComObject WScript.Shell
+    $Created = [System.Collections.Generic.List[string]]::new()
+    foreach ($Folder in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) | Where-Object { $_ }) {
+        $Path = Join-Path $Folder 'GOOGLE-DAGI.lnk'
+        $Link = $Shell.CreateShortcut($Path)
+        $Link.TargetPath = $Pwsh
+        $Link.Arguments = Get-LauncherArgumentString -SourceDir $SourceDir -Options $Options
+        $Link.WorkingDirectory = $SourceDir
+        $Link.Description = 'Update GOOGLE-DAGI if needed, then start the cockpit'
+        $Link.Save()
+        $Created.Add($Path)
+    }
+    return , $Created.ToArray()
+}
+
+function Get-WorkspaceVersion {
+    param([Parameter(Mandatory)][string]$CargoToml)
+    $InSection = $false
+    foreach ($Line in [System.IO.File]::ReadAllLines($CargoToml)) {
+        if ($Line -match '^\s*\[(.+)\]\s*$') { $InSection = $Matches[1].Trim() -eq 'workspace.package'; continue }
+        if ($InSection -and $Line -match '^\s*version\s*=\s*"([^"]+)"') { return $Matches[1] }
+    }
+    throw "No [workspace.package] version in $CargoToml"
+}
+
+function Get-ReleaseTag {
+    param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Commit)
+    if ($Commit -notmatch '^[0-9a-f]{7,40}$') { throw "Not a commit id: '$Commit'" }
+    return "v$Version-g$($Commit.Substring(0, 7))"
+}
+
+function Build-ReleasePackage {
+    # Zip with the checked cockpit build, the fallback extension (without this PC's key) and the
+    # bootstrap scripts, plus a sha256sum-style checksum file. Returns both paths.
+    param(
+        [Parameter(Mandatory)][hashtable]$Build,
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$OutDir,
+        [Parameter(Mandatory)][string]$Tag,
+        [string]$Arch = 'x64'
+    )
+    $Stage = Join-Path $OutDir "stage-$Tag"
+    if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
+    foreach ($Sub in @('extension', 'bootstrap')) { New-Item -ItemType Directory -Path (Join-Path $Stage $Sub) -Force | Out-Null }
+    Copy-Item -LiteralPath $Build['exe'] -Destination (Join-Path $Stage $Build['exeName'])
+    foreach ($Js in @('manifest.json', 'background.js', 'content.js')) {
+        Copy-Item -LiteralPath (Join-Path (Join-Path $RepoRoot 'extension') $Js) -Destination (Join-Path $Stage "extension/$Js")
+    }
+    foreach ($Ps in @('Get-GoogleDagi.ps1', 'Install-GoogleDagi.ps1')) {
+        Copy-Item -LiteralPath (Join-Path (Join-Path $RepoRoot 'bootstrap') $Ps) -Destination (Join-Path $Stage "bootstrap/$Ps")
+    }
+    $Info = [ordered]@{ tag = $Tag; commit = $Build['commit']; buildHash = $Build['hash']; checks = $Build['checks']; builtAt = $Build['builtAt'] }
+    Write-Utf8LfText -Path (Join-Path $Stage 'BUILD.json') -Content ($Info | ConvertTo-Json)
+    $Zip = Join-Path $OutDir "google-dagi-$Tag-windows-$Arch.zip"
+    if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip -Force }
+    Compress-Archive -Path (Join-Path $Stage '*') -DestinationPath $Zip
+    Remove-Item -LiteralPath $Stage -Recurse -Force
+    $Sum = "$Zip.sha256"
+    $Hex = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Utf8LfText -Path $Sum -Content "$Hex  $(Split-Path -Path $Zip -Leaf)"
+    return , @($Zip, $Sum)
+}
+
+function Confirm-ReleasableSource {
+    # A release must be exactly a commit that GitHub already has: no local edits, and pushed.
+    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string]$Commit)
+    $Dirty = & git -C $RepoRoot status --porcelain --untracked-files=no
+    if ($LASTEXITCODE -ne 0) { throw "git status failed in $RepoRoot." }
+    if ("$Dirty".Trim()) { throw 'The clone has local changes, so the build does not match any commit. Commit or discard them before -PublishRelease.' }
+    $Head = Get-HeadCommit -RepoRoot $RepoRoot
+    if ($Head -ne $Commit) { throw "The last good build is from $Commit but the clone is at $Head; not publishing a mismatched release." }
+    $Remote = & git -C $RepoRoot branch -r --contains $Commit
+    if ($LASTEXITCODE -ne 0 -or -not "$Remote".Trim()) { throw "Commit $Commit is not on any remote branch. Push it before -PublishRelease." }
+}
+
+function Publish-GitHubRelease {
+    # Uploads the package with the GitHub CLI (no Actions needed). Skips a tag that already exists.
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string]$Tag,
+        [Parameter(Mandatory)][string]$Commit,
+        [Parameter(Mandatory)][string[]]$Assets
+    )
+    if (-not (Get-Command 'gh' -ErrorAction SilentlyContinue)) {
+        throw 'The GitHub CLI is missing. Install it with: winget install --id GitHub.cli -e, then run: gh auth login'
+    }
+    $null = Invoke-NativeChecked -FilePath 'gh' -Arguments @('auth', 'status') -WorkingDirectory $RepoRoot -Quiet
+    & gh release view $Tag --json tagName 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "[release] $Tag already exists; nothing to upload." -ForegroundColor Green
+        return $false
+    }
+    $Notes = "Local build of $Commit. Built and checked on the maintainer's PC by bootstrap\Install-GoogleDagi.ps1 -PublishRelease (no GitHub Actions)."
+    $Arguments = @('release', 'create', $Tag) + $Assets + @('--target', $Commit, '--title', $Tag, '--notes', $Notes)
+    $null = Invoke-NativeChecked -FilePath 'gh' -Arguments $Arguments -WorkingDirectory $RepoRoot
+    return $true
+}
+
 function Publish-FailureReport {
     param(
         [Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord,
@@ -463,6 +742,9 @@ function Publish-FailureReport {
 
 $FactoryDir = ''
 $CompileLog = ''
+$UpdateFailed = $false
+# What a shortcut, the nightly task or a hand-over passes on, before any parameter is adjusted.
+$LaunchOptions = Get-LauncherOptionList -Workspace $Workspace -WorkerTabs $WorkerTabs -BridgePort $BridgePort -Checks $Checks -ChromeUserDataDir $ChromeUserDataDir -DisableShadowGit:$DisableShadowGit -PublishRelease:$PublishRelease
 $script:Step = 'self-check'
 try {
     if ($PSCommandPath) { Test-PowerShellAstClean -FilePath $PSCommandPath }
@@ -478,12 +760,11 @@ try {
         # update the clone, then hand over to the clone's own installer so the newest code runs.
         $script:Step = 'get source'
         $Source = Sync-SourceClone -RepoUrl $RepoUrl
-        $Forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Source 'bootstrap\Install-GoogleDagi.ps1'),
-            '-RepoRoot', $Source, '-WorkerTabs', "$WorkerTabs", '-BridgePort', "$BridgePort")
-        if ($Workspace) { $Forward += @('-Workspace', $Workspace) }
-        if ($DisableShadowGit) { $Forward += '-DisableShadowGit' }
-        if ($ForceRebuild) { $Forward += '-ForceRebuild' }
-        if ($NoLaunch) { $Forward += '-NoLaunch' }
+        $Forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Source 'bootstrap\Install-GoogleDagi.ps1'), '-RepoRoot', $Source) + $LaunchOptions
+        $Forward += @('-KeepBuilds', "$KeepBuilds", '-NightlyAt', $NightlyAt)
+        foreach ($Flag in @('ForceRebuild', 'NoLaunch', 'RegisterNightlyUpdate', 'UnregisterNightlyUpdate', 'InstallShortcut')) {
+            if ($PSBoundParameters.ContainsKey($Flag) -and $PSBoundParameters[$Flag]) { $Forward += "-$Flag" }
+        }
         Write-Host "[source] Running the installer from $Source" -ForegroundColor Cyan
         & (Get-PwshPath) @Forward
         $ChildCode = $LASTEXITCODE
@@ -537,9 +818,11 @@ try {
     $script:Step = 'Rust toolchain'
     Initialize-RustToolchain -Root $Root -RepoRoot $RepoRoot
 
-    # 3. Hash-gated build
+    # 3. Hash-gated build, checks, and promotion of the last good build
     $script:Step = 'build dagi-cockpit'
-    $CockpitExe = Join-Path $env:CARGO_TARGET_DIR 'release\dagi-cockpit.exe'
+    $BuiltExe = Join-Path $env:CARGO_TARGET_DIR 'release\dagi-cockpit.exe'
+    $BuildsDir = Join-Path $Root 'builds'
+    if (-not (Test-Path -LiteralPath $BuildsDir)) { New-Item -ItemType Directory -Path $BuildsDir -Force | Out-Null }
     $HashInputs = @(
         Get-ChildItem -LiteralPath $RepoRoot -File | Where-Object { $_.Name -in @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }
         Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'cockpit') -Recurse -File -Include '*.rs', 'Cargo.toml'
@@ -549,28 +832,69 @@ try {
     ) | ForEach-Object { $_.FullName }
     $BuildHash = Get-CompositeSha256 -Paths $HashInputs
     $HashFile = Join-Path $Root '.build_sha256'
-    $PrevHash = if (Test-Path -LiteralPath $HashFile) { (Get-Content -LiteralPath $HashFile -Raw).Trim() } else { '' }
+    $FailedHashFile = Join-Path $Root '.failed_build_sha256'
     $CompileLog = Join-Path $Root 'last_compile_error.txt'
-    if ($ForceRebuild -or $PrevHash -ne $BuildHash -or -not (Test-Path -LiteralPath $CockpitExe)) {
-        Write-Host '[2/5] Building dagi-cockpit (release, --locked)...' -ForegroundColor Cyan
-        $null = Invoke-NativeChecked -FilePath 'cargo' -Arguments @('build', '--release', '--locked', '-p', 'dagi-cockpit') -WorkingDirectory $RepoRoot -LogPath $CompileLog
-        Write-Utf8LfText -Path $HashFile -Content $BuildHash
-    } else {
-        Write-Host '[2/5] Sources unchanged; reusing existing dagi-cockpit build.' -ForegroundColor Green
+    $Commit = Get-HeadCommit -RepoRoot $RepoRoot
+    $Current = Get-CurrentCockpitBuild -BuildsDir $BuildsDir
+    $FailedHash = if (Test-Path -LiteralPath $FailedHashFile) { (Get-Content -LiteralPath $FailedHashFile -Raw).Trim() } else { '' }
+    $Lock = Enter-UpdateLock -Path (Join-Path $Root '.update.lock')
+    try {
+        if (-not $Lock) {
+            if (-not $Current) { throw 'Another GOOGLE-DAGI update is running and there is no earlier build to start. Wait for it to finish and rerun.' }
+            Write-Warning 'Another update is running (the nightly task?); starting the last good build without updating.'
+        } elseif (-not $ForceRebuild -and $Current -and $Current['hash'] -eq $BuildHash) {
+            Write-Host "[2/5] Sources unchanged; using build $($Current['id'])." -ForegroundColor Green
+        } elseif (-not $ForceRebuild -and $Current -and $FailedHash -eq $BuildHash) {
+            # Do not spend another long build on sources that already failed: wait for a new commit.
+            Write-Warning "These sources failed to build or test before (see $CompileLog). Starting the last good build $($Current['id']); -ForceRebuild retries."
+            $UpdateFailed = $true
+        } else {
+            try {
+                Write-Host '[2/5] Building dagi-cockpit (release, --locked)...' -ForegroundColor Cyan
+                $null = Invoke-NativeChecked -FilePath 'cargo' -Arguments @('build', '--release', '--locked', '-p', 'dagi-cockpit') -WorkingDirectory $RepoRoot -LogPath $CompileLog
+                $CheckArgs = Get-CheckArgumentList -Checks $Checks
+                if ($CheckArgs.Count -gt 0) {
+                    $script:Step = "checks ($Checks)"
+                    Write-Host "[2/5] Running the $Checks checks: cargo $($CheckArgs -join ' ')" -ForegroundColor Cyan
+                    $null = Invoke-NativeChecked -FilePath 'cargo' -Arguments $CheckArgs -WorkingDirectory $RepoRoot -LogPath $CompileLog
+                }
+                $script:Step = 'promote build'
+                $Current = Publish-CockpitBuild -SourceExe $BuiltExe -BuildsDir $BuildsDir -BuildHash $BuildHash -Commit $Commit -Checks $Checks -Keep $KeepBuilds
+                Write-Utf8LfText -Path $HashFile -Content $BuildHash
+                if (Test-Path -LiteralPath $FailedHashFile) { Remove-Item -LiteralPath $FailedHashFile -Force }
+                Write-Host "[2/5] New build $($Current['id']) passed and is now the one that runs." -ForegroundColor Green
+            } catch {
+                Write-Utf8LfText -Path $FailedHashFile -Content $BuildHash
+                if (-not $Current) { throw }
+                # Keep the last good build: report the failure, then carry on with it.
+                $Report = Publish-FailureReport -ErrorRecord $_ -FactoryDir $FactoryDir -CompileLog $CompileLog
+                Write-Host $Report -ForegroundColor Red
+                Write-Warning "The update failed (report above, also on your clipboard). Keeping the last good build $($Current['id'])."
+                $UpdateFailed = $true
+            }
+        }
+    } finally {
+        if ($Lock) { $Lock.Dispose() }
     }
+    $CockpitExe = $Current['exe']
 
     # 4. Extension deployment with a stable ID (fallback bridge until attach is proven on this PC)
     $script:Step = 'deploy extension'
-    Write-Host '[3/5] Deploying the fallback Chrome extension...' -ForegroundColor Cyan
     $Identity = Get-ExtensionIdentity -IdentityFile (Join-Path $Root 'extension_identity.json')
-    foreach ($Js in @('background.js', 'content.js')) {
-        Copy-Item -LiteralPath (Join-Path $RepoRoot "extension\$Js") -Destination (Join-Path $ExtDir $Js) -Force
+    if ($UpdateFailed -and (Test-Path -LiteralPath (Join-Path $ExtDir 'manifest.json'))) {
+        # The files deployed with the last good build stay, so extension and cockpit match.
+        Write-Host '[3/5] Keeping the deployed fallback extension (update failed).' -ForegroundColor Yellow
+    } else {
+        Write-Host '[3/5] Deploying the fallback Chrome extension...' -ForegroundColor Cyan
+        foreach ($Js in @('background.js', 'content.js')) {
+            Copy-Item -LiteralPath (Join-Path $RepoRoot "extension\$Js") -Destination (Join-Path $ExtDir $Js) -Force
+        }
+        $Manifest = Get-Content -LiteralPath (Join-Path $RepoRoot 'extension\manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+        $Manifest['key'] = $Identity.PublicKeyBase64
+        Write-Utf8LfText -Path (Join-Path $ExtDir 'manifest.json') -Content ($Manifest | ConvertTo-Json -Depth 8)
     }
-    $Manifest = Get-Content -LiteralPath (Join-Path $RepoRoot 'extension\manifest.json') -Raw | ConvertFrom-Json -AsHashtable
-    $Manifest['key'] = $Identity.PublicKeyBase64
-    Write-Utf8LfText -Path (Join-Path $ExtDir 'manifest.json') -Content ($Manifest | ConvertTo-Json -Depth 8)
 
-    # 5. Native messaging host
+    # 5. Native messaging host (points at the promoted build, rewritten on every run)
     $script:Step = 'register native messaging host'
     Write-Host '[4/5] Registering native messaging host...' -ForegroundColor Cyan
     $GitMode = if ($DisableShadowGit) { 'no-git' } else { 'use-git' }
@@ -593,14 +917,55 @@ try {
     # 6. Launch
     $script:Step = 'launch cockpit'
     if (-not $NoLaunch) {
-        Write-Host '[5/5] Launching cockpit...' -ForegroundColor Cyan
+        Write-Host "[5/5] Launching cockpit (build $($Current['id']))..." -ForegroundColor Cyan
         $CockpitArgs = Get-CockpitArgumentList -Workspace $Workspace -GitMode $GitMode -WorkerTabs $WorkerTabs -BridgePort $BridgePort -ChromeUserDataDir $ChromeUserDataDir
         Start-Process -FilePath $CockpitExe -ArgumentList $CockpitArgs -WorkingDirectory $Workspace
     }
+
+    # 7. Optional automation: nightly update, shortcuts, local release
+    $Pwsh = Get-PwshPath
+    if ($UnregisterNightlyUpdate) {
+        $script:Step = 'remove nightly update'
+        if (Unregister-NightlyUpdateTask) { Write-Host "[auto] Removed the '$(Get-NightlyTaskName)' task." -ForegroundColor Cyan }
+    }
+    if ($RegisterNightlyUpdate) {
+        $script:Step = 'register nightly update'
+        Register-NightlyUpdateTask -Pwsh $Pwsh -SourceDir $RepoRoot -At $NightlyAt -Options $LaunchOptions
+        Write-Host "[auto] Task Scheduler runs '$(Get-NightlyTaskName)' daily at $NightlyAt while you are signed in (Task Scheduler > Task Scheduler Library)." -ForegroundColor Cyan
+    }
+    if ($InstallShortcut) {
+        $script:Step = 'create shortcuts'
+        $Links = Install-LauncherShortcut -Pwsh $Pwsh -SourceDir $RepoRoot -Options $LaunchOptions
+        Write-Host "[auto] Shortcuts: $($Links -join ', ')" -ForegroundColor Cyan
+    }
+    if ($PublishRelease) {
+        $script:Step = 'publish release'
+        if ($UpdateFailed) {
+            Write-Warning 'Not publishing a release: this update failed, and the last good build is not the current source.'
+        } else {
+            Confirm-ReleasableSource -RepoRoot $RepoRoot -Commit $Current['commit']
+            $Tag = Get-ReleaseTag -Version (Get-WorkspaceVersion -CargoToml (Join-Path $RepoRoot 'Cargo.toml')) -Commit $Current['commit']
+            $Arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { 'arm64' } else { 'x64' }
+            $Assets = Build-ReleasePackage -Build $Current -RepoRoot $RepoRoot -OutDir (Join-Path $Root 'releases') -Tag $Tag -Arch $Arch
+            if (Publish-GitHubRelease -RepoRoot $RepoRoot -Tag $Tag -Commit $Current['commit'] -Assets $Assets) {
+                Write-Host "[release] Published $Tag with $(Split-Path -Path $Assets[0] -Leaf)." -ForegroundColor Green
+            }
+        }
+    }
+
     Write-Host ''
-    Write-Host 'Ready.' -ForegroundColor Green
+    if ($UpdateFailed) {
+        Write-Host "Running the last good build $($Current['id']); the newest source did not pass. See $CompileLog." -ForegroundColor Yellow
+    } else {
+        Write-Host 'Ready.' -ForegroundColor Green
+    }
     Write-Host (Get-ChromeAttachAdvice -Major $ChromeMajor -MinMajor $MinChromeMajor) -ForegroundColor Green
     Write-Host "Fallback only if attaching is not possible: chrome://extensions > Developer mode > Load unpacked > $ExtDir (extension ID $($Identity.ExtensionId))" -ForegroundColor DarkGray
+    # Exit code 2: running, but on the last good build (Task Scheduler shows it as a failed run).
+    if ($UpdateFailed) {
+        if ($PSCommandPath) { exit 2 }
+        $global:LASTEXITCODE = 2
+    }
 } catch {
     $Report = Publish-FailureReport -ErrorRecord $_ -FactoryDir $FactoryDir -CompileLog $CompileLog
     Write-Host $Report -ForegroundColor Red

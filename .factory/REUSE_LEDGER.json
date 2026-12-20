@@ -166,6 +166,18 @@
     {
       "fact": "Gemini Notebook API (notebook.googleapis.com/v1, public preview): notebooks create/get/list/patch with fields name, displayName, createTime only; sources create/upload/get/list (web, YouTube, text, Markdown, files). No notebook instructions field, no source delete (roadmap), personal accounts only, OAuth client in a user-created Google Cloud project plus x-goog-user-project",
       "used_by": "E3 decision: no API provisioning backend (instructions cannot be set, stale sources cannot be removed). Read 2026-12-20 from developers.google.com/notebook reference, authentication and roadmap pages"
+    },
+    {
+      "fact": "gh release create <tag> [files] --target <branch|full SHA> --title --notes creates the tag on GitHub at that commit and uploads the assets; gh release view <tag> exits non-zero when the release does not exist",
+      "used_by": "bootstrap Publish-GitHubRelease (local releases without GitHub Actions). Checked against gh 2.89.0 --help and cli.github.com/manual/gh_release_create on 2026-12-20"
+    },
+    {
+      "fact": "ScheduledTasks module (New-ScheduledTaskAction/Trigger/SettingsSet/Principal, Register-ScheduledTask -Force) is usable from PowerShell 7 on Windows; a principal with -LogonType Interactive -RunLevel Limited runs as the signed-in user with no stored password",
+      "used_by": "bootstrap Register-NightlyUpdateTask. From learn.microsoft.com (New-ScheduledTaskPrincipal, security contexts for running tasks); registration without admin rights is assumption A22"
+    },
+    {
+      "fact": "Windows locks a running .exe against overwrite, so cargo cannot replace target/release/dagi-cockpit.exe while the cockpit runs from it",
+      "used_by": "bootstrap Publish-CockpitBuild: the cockpit runs from a promoted copy under <build root>/builds/<id>/"
     }
   ],
   "removed": {

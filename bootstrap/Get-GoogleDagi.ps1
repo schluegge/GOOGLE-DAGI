@@ -12,8 +12,18 @@
     <drive>:\DarkFactoryBuild\google-dagi: Windows paths ignore case, and that folder is the
     installer's build root, where the deployed extension would overwrite the repository's files.
     Safe to rerun: later runs update the clone and rebuild only when sources changed.
+    This is also the everyday launcher: a new build only replaces the running one after it built
+    and passed the checks (-Checks Quick|Full|None), otherwise the last good build starts. Offline,
+    the pull is skipped and the cockpit starts from the current build.
+    One-time automation, all optional and reversible:
+      -InstallShortcut          Start menu and desktop entries that run this launcher.
+      -RegisterNightlyUpdate    Task Scheduler updates and rebuilds daily (-NightlyAt 03:00), as you,
+                                without admin rights. -UnregisterNightlyUpdate removes it.
+      -PublishRelease           Zips the checked build and uploads it with the GitHub CLI (gh).
 .EXAMPLE
     pwsh -NoProfile -ExecutionPolicy Bypass -File .\Get-GoogleDagi.ps1
+.EXAMPLE
+    pwsh -NoProfile -ExecutionPolicy Bypass -File .\Get-GoogleDagi.ps1 -InstallShortcut -RegisterNightlyUpdate
 #>
 [CmdletBinding()]
 param(
@@ -24,7 +34,15 @@ param(
     [ValidateRange(1024, 65535)][int]$BridgePort = 49222,
     [switch]$DisableShadowGit,
     [switch]$ForceRebuild,
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [string]$ChromeUserDataDir = '',
+    [ValidateSet('Quick', 'Full', 'None')][string]$Checks = 'Quick',
+    [ValidateRange(1, 20)][int]$KeepBuilds = 3,
+    [switch]$RegisterNightlyUpdate,
+    [ValidatePattern('^([01]\d|2[0-3]):[0-5]\d$')][string]$NightlyAt = '03:00',
+    [switch]$UnregisterNightlyUpdate,
+    [switch]$InstallShortcut,
+    [switch]$PublishRelease
 )
 
 Set-StrictMode -Version Latest
@@ -56,6 +74,24 @@ function Initialize-Git {
     }
 }
 
+function Get-InstallerArgumentList {
+    # Everything this launcher was given, forwarded to the clone's installer as plain tokens.
+    param(
+        [Parameter(Mandatory)][string]$Installer,
+        [Parameter(Mandatory)][string]$SourceDir,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Bound
+    )
+    $Forward = [System.Collections.Generic.List[string]]::new()
+    $Forward.AddRange([string[]]@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Installer, '-RepoRoot', $SourceDir))
+    foreach ($Name in @('Workspace', 'WorkerTabs', 'BridgePort', 'ChromeUserDataDir', 'Checks', 'KeepBuilds', 'NightlyAt')) {
+        if ($Bound.Contains($Name) -and "$($Bound[$Name])") { $Forward.AddRange([string[]]@("-$Name", "$($Bound[$Name])")) }
+    }
+    foreach ($Name in @('DisableShadowGit', 'ForceRebuild', 'NoLaunch', 'RegisterNightlyUpdate', 'UnregisterNightlyUpdate', 'InstallShortcut', 'PublishRelease')) {
+        if ($Bound.Contains($Name) -and $Bound[$Name]) { $Forward.Add("-$Name") }
+    }
+    return , $Forward.ToArray()
+}
+
 function Invoke-Git {
     param([Parameter(Mandatory)][string[]]$Arguments)
     & git @Arguments
@@ -69,7 +105,12 @@ try {
 
     if (Test-Path -LiteralPath (Join-Path $SourceDir '.git')) {
         Write-Host "[source] Updating $SourceDir" -ForegroundColor Cyan
-        Invoke-Git -Arguments @('-C', $SourceDir, 'pull', '--ff-only')
+        try {
+            Invoke-Git -Arguments @('-C', $SourceDir, 'pull', '--ff-only')
+        } catch {
+            # Offline, or local edits that block a fast-forward: start with the files already here.
+            Write-Warning "Could not update $SourceDir, continuing with its current files. $($_.Exception.Message)"
+        }
     } else {
         if ((Test-Path -LiteralPath $SourceDir) -and @(Get-ChildItem -LiteralPath $SourceDir -Force).Count -gt 0) {
             throw "$SourceDir exists, is not empty and is not a git clone. Move it away or pass -SourceDir."
@@ -82,11 +123,7 @@ try {
     }
 
     $Installer = Join-Path $SourceDir 'bootstrap\Install-GoogleDagi.ps1'
-    $Forward = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Installer, '-RepoRoot', $SourceDir, '-WorkerTabs', "$WorkerTabs", '-BridgePort', "$BridgePort")
-    if ($Workspace) { $Forward += @('-Workspace', $Workspace) }
-    if ($DisableShadowGit) { $Forward += '-DisableShadowGit' }
-    if ($ForceRebuild) { $Forward += '-ForceRebuild' }
-    if ($NoLaunch) { $Forward += '-NoLaunch' }
+    $Forward = Get-InstallerArgumentList -Installer $Installer -SourceDir $SourceDir -Bound $PSBoundParameters
     # A child pwsh keeps the installer's own error handling and exit code intact.
     $Pwsh = [Environment]::ProcessPath
     if (-not $Pwsh -or [IO.Path]::GetFileNameWithoutExtension($Pwsh) -ne 'pwsh') { $Pwsh = Join-Path $PSHOME 'pwsh.exe' }

@@ -1,0 +1,122 @@
+# AGENTS.md: operating manual for AI contributors
+
+This repository is meant to be maintained by AI agents, with no human in the loop. Humans set the
+direction in `.factory/VISION.md` and `.factory/ROADMAP.json` and answer `needs-human` issues.
+Everything else, from picking up an issue to merging, happens through the loop described here.
+Read this file completely before changing anything.
+
+## 1. What this repository is
+
+GOOGLE-DAGI is a local control plane (the Rust **cockpit**) that drives browser tabs of an AI
+chat surface through a Chrome MV3 **extension** and a native-messaging bridge. The tabs are
+stateless compute. The cockpit owns the truth: the DAG, its SQLite journal, the compiler and AST
+gates, the holdout scenarios and the reviewer verdict.
+
+| Path | What lives there |
+|---|---|
+| `crates/dagi-core/` | Deterministic core: wire framing, attachment store, context/heal packs, notebooks, selector registry, lessons, recon, telemetry. No UI, no I/O beyond `.factory/`. |
+| `cockpit/` | GPUI desktop app (`dagi-cockpit`): scheduler, SQLite journal, IPC hub on `127.0.0.1`, native-messaging proxy. |
+| `extension/` | MV3 extension: `background.js` (frame reassembly, routing) and `content.js` (DOM automation). |
+| `bootstrap/Install-GoogleDagi.ps1` | Windows host provisioning: toolchain, hash-gated build, extension identity, native host registration. |
+| `tests/js/` | Node contract test (Rust frames into `background.js`) and Playwright fixture tests for `content.js`. |
+| `.factory/` | Durable project state: vision, roadmap, assumptions, infra requests, reuse ledger, holdout scenarios. |
+| `tools/ci/` | Gates used by CI and by you locally. |
+| `docs/` | Architecture, wire protocol, pre-mortem. |
+
+## 2. Commands (run them all before you push)
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+```
+
+```bash
+mkdir -p /tmp/dagi-ws/.factory
+cargo run -q --locked -p dagi-core --example emit_frames -- /tmp/dagi-ws > /tmp/frames.json
+cargo run -q --locked -p dagi-core --example dump_defaults > /tmp/defaults.json
+node tools/ci/check-consistency.mjs /tmp/defaults.json
+DF_FRAMES=/tmp/frames.json node --test tests/js/background.test.mjs
+```
+
+```bash
+(cd tests/js && npm ci && npx playwright install chromium)
+node --test tests/js/content.playwright.test.mjs
+```
+
+```bash
+shellcheck tools/*.sh tools/ci/*.sh
+npx --yes jscpd@5.4.4 --threshold 3 --min-tokens 60 --reporters console --ignore "**/target/**,**/node_modules/**" extension cockpit/src crates
+```
+
+Mutation testing runs nightly; to run it yourself (slow, about 15 minutes):
+
+```bash
+env -u CARGO_TARGET_DIR cargo mutants -p dagi-core --no-shuffle -j 4 -o mutants.out
+tools/ci/mutation-gate.sh mutants.out/mutants.out 85
+```
+
+Linux builds of the cockpit need `libxkbcommon-dev` and `libxkbcommon-x11-dev`. The toolchain
+comes from `rust-toolchain.toml`; do not override it.
+
+## 3. Invariants (CI enforces each one; do not work around them)
+
+1. **Specs and implementation never change in the same PR.** `tests/` and
+   `.factory/holdout_scenarios/` are the spec; `extension/`, `cockpit/src/`, `crates/*/src/`,
+   `crates/*/examples/` and `bootstrap/` are the implementation. `tools/ci/spec-guard.sh` fails a
+   PR that touches both. A spec PR gets the `spec-change` label and is **never auto-merged**.
+2. **The test count never drops** in an implementation PR, and holdout scenarios are never deleted.
+   If a test is wrong, open a spec PR that explains why.
+3. **Cross-file contracts stay in lockstep**, checked by `tools/ci/check-consistency.mjs`:
+   - the native host name in `extension/background.js` and in the installer;
+   - the manifest version and the workspace version;
+   - the selector registry defaults in Rust (`selectors::default_registry`) and in `content.js`.
+   Change both sides in one PR.
+4. **Host-to-extension frames stay under 1 MB.** `wire::CHUNK_RAW_BYTES` is 700000 raw bytes.
+   Do not raise it.
+5. **Never call `input.click()` on a file input** in `content.js` (it opens the OS picker). Use the
+   `DataTransfer` paths that already exist.
+6. **Loopback only.** IPC binds `127.0.0.1`, never `0.0.0.0`. The extension's host permissions stay
+   limited to `google.com`.
+7. **No new dependency unless it is permissively licensed** (see `deny.toml`), from crates.io or
+   npm, and recorded in `.factory/REUSE_LEDGER.json` with its version and the reason.
+8. **No `unsafe`** (`unsafe_code = "forbid"` workspace-wide). No `TODO`, `FIXME`, placeholder
+   values or empty `catch` blocks.
+9. **PowerShell:** `#Requires -Version 7.0` alone on line 1, then a blank line. No here-strings,
+   no `Invoke-Expression`, no hidden windows. The Windows CI job parses the installer and runs
+   PSScriptAnalyzer.
+10. **Files are UTF-8 without BOM, LF line endings** (`.gitattributes` makes `.bat`/`.cmd` CRLF).
+11. **GitHub Actions are pinned to full commit SHAs** with the tag in a comment.
+
+## 4. The loop
+
+1. Work comes from issues labelled `agent-ready`. The nightly workflow files them automatically
+   (mutation survivors, toolchain or dependency breakage, selector drift). Humans may file them
+   with the "Agent task" template.
+2. `.github/workflows/agent.yml` runs the agent on a `claude/` branch.
+3. You open a PR using `.github/pull_request_template.md`. Keep it to one concern.
+4. `ci-gate` is the single required check. `automerge.yml` turns on squash auto-merge for `claude/`
+   and Dependabot branches unless the PR is labelled `spec-change` or `needs-human`.
+5. After merge, update `.factory/ROADMAP.json` if a milestone moved.
+
+## 5. Definition of done
+
+- Every command in section 2 exits 0 locally.
+- New behaviour has a test that fails without the change (mutation testing will find it if not).
+- Any new external fact (crate version, API signature, platform limit) is in
+  `.factory/REUSE_LEDGER.json`, with how it was verified.
+- Any unverified assumption is in `.factory/ASSUMPTIONS.md`.
+- The PR description says what changed, why, and which invariant or holdout covers it.
+
+## 6. When to stop and escalate
+
+Add the `needs-human` label, explain in one comment what decision is needed, and stop, when:
+
+- the task needs a credential, a paid service, or a live Google session (see
+  `.factory/INFRA_REQUESTS.json`);
+- a fix would need a spec change you cannot justify from `VISION.md`;
+- the change would touch the Terms-of-Service posture (pacing, automation scope);
+- the same issue has failed CI twice in a row: do not try a third time.
+
+Never disable a gate, lower a threshold, skip a test or loosen `deny.toml` to get green.

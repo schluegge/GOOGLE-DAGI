@@ -1,0 +1,9 @@
+# Everything is LF in the repository; the installer writes CRLF only where Windows needs it.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.jpg binary
+*.ico binary
+Cargo.lock linguist-generated=true
+tests/js/package-lock.json linguist-generated=true

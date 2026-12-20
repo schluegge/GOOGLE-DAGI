@@ -1,0 +1,35 @@
+name: automerge
+
+# Turns on GitHub auto-merge for agent and Dependabot PRs. The merge itself still waits for the
+# ruleset's required check (ci-gate). Spec-only PRs (`spec-change`) and `needs-human` PRs are never auto-merged.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable:
+    if: >-
+      github.event.pull_request.draft == false &&
+      (startsWith(github.event.pull_request.head.ref, 'claude/') || github.event.pull_request.user.login == 'dependabot[bot]') &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !contains(github.event.pull_request.labels.*.name, 'spec-change') &&
+      !contains(github.event.pull_request.labels.*.name, 'needs-human')
+    runs-on: ubuntu-24.04
+    steps:
+      # No checkout: pull_request_target must never run PR code with a write token.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR"
+  disable:
+    if: contains(github.event.pull_request.labels.*.name, 'spec-change') || contains(github.event.pull_request.labels.*.name, 'needs-human')
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --disable-auto "$PR" || true

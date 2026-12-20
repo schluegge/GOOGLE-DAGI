@@ -1,0 +1,32 @@
+# Build output
+/target/
+**/node_modules/
+
+# Runtime state the cockpit writes into .factory/ (never committed: per-machine, may hold prompts or code)
+/.factory/DAG_JOURNAL.sqlite*
+/.factory/TELEMETRY.jsonl
+/.factory/attachments/
+/.factory/DOM_RECON/
+/.factory/HOST_INVENTORY.json
+/.factory/NOTEBOOKS.json
+/.factory/notebooks/
+/.factory/LESSONS.json
+/.factory/LESSONS.md
+/.factory/last_bootstrap_error.txt
+/.factory/last_compile_error.txt
+/.factory/extension_identity.json
+/.factory/hub.token
+cockpit.log
+.build_sha256
+
+# Secrets and keys (the extension identity key is per-machine)
+*.pem
+*.key
+.env
+.env.*
+
+# Tool output
+/mutants.out*/
+/tests/js/test-results/
+.DS_Store
+Thumbs.db

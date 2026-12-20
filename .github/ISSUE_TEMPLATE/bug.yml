@@ -1,0 +1,15 @@
+name: Bug
+description: Something verifiably wrong.
+labels: ["agent-ready"]
+body:
+  - type: textarea
+    id: observed
+    attributes: { label: Observed, description: What happened, with logs or the failing run link }
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes: { label: Expected }
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes: { label: Reproduction, description: Smallest steps or a failing test }

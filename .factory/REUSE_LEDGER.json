@@ -1,0 +1,115 @@
+{
+  "schema_version": "14.0",
+  "verified_at": "2026-12-20",
+  "method": "crates.io / npm registry API and git ls-remote at commit time; compiled and tested with rustc 1.100.1 on Linux",
+  "crates": {
+    "gpui-kit": {
+      "version": "1.0.0",
+      "license": "Apache-2.0",
+      "note": "pulls gpui-macros 0.3.0 (needs rustc >= 1.100 verified)"
+    },
+    "sha2": {
+      "version": "0.11.3",
+      "license": "MIT OR Apache-2.0",
+      "api": "sha2::{Digest, Sha256}; Sha256::digest(bytes)"
+    },
+    "base64": {
+      "version": "0.23.1",
+      "license": "MIT OR Apache-2.0",
+      "api": "base64::engine::general_purpose::STANDARD.encode/decode via base64::Engine"
+    },
+    "schemars": {
+      "version": "0.8.22",
+      "license": "MIT",
+      "note": "1.x available; staying on 0.8 to match jsonschema usage"
+    },
+    "jsonschema": {
+      "version": "0.66",
+      "license": "MIT"
+    },
+    "petgraph": {
+      "version": "0.8",
+      "license": "MIT OR Apache-2.0"
+    },
+    "rusqlite": {
+      "version": "0.44",
+      "license": "MIT",
+      "features": [
+        "bundled"
+      ],
+      "note": "bumped from 0.33: RUSTSEC-2026-0459 affects the SQLite bundled by libsqlite3-sys 0.31; API unchanged for our use"
+    },
+    "tree-sitter": {
+      "version": "0.27",
+      "license": "MIT"
+    },
+    "soft-canonicalize": {
+      "version": "0.5",
+      "license": "MIT OR Apache-2.0",
+      "features": [
+        "anchored",
+        "dunce"
+      ]
+    },
+    "jiff": {
+      "version": "1.1.1",
+      "license": "Unlicense OR MIT",
+      "api": "jiff::ZonedDateTime::now().strftime(..); jiff::Timestamp::now().as_millisecond()",
+      "note": "replaces chrono (RUSTSEC-2026-0543, unmaintained); 1.x has no jiff::Zoned type"
+    }
+  },
+  "npm": {
+    "playwright": {
+      "version": "1.63.0",
+      "license": "Apache-2.0",
+      "note": "pinned to the version verified in CI image; 1.66.1 is latest"
+    }
+  },
+  "tools": {
+    "cargo-deny": "0.22.3",
+    "cargo-mutants": "27.1.0",
+    "jscpd": "5.4.4",
+    "actionlint": "1.7.12",
+    "shellcheck": "0.9.0"
+  },
+  "github_actions": {
+    "actions/checkout": {
+      "tag": "v7.0.1",
+      "sha": "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    },
+    "actions/setup-node": {
+      "tag": "v7.2.0",
+      "sha": "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
+    },
+    "Swatinem/rust-cache": {
+      "tag": "v2.9.3",
+      "sha": "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+    },
+    "EmbarkStudios/cargo-deny-action": {
+      "tag": "v2.1.5",
+      "sha": "bb119f768ea239e765aeaef5769558d4f21213aa"
+    },
+    "anthropics/claude-code-action": {
+      "tag": "v1.0.298",
+      "sha": "bbf0250c9672175517039bce8e01e0ec1dfc7b23"
+    }
+  },
+  "platform_facts": [
+    {
+      "fact": "Chrome native messaging: host->extension messages max 1 MB; extension->host max 64 MiB",
+      "used_by": "dagi-core wire::CHUNK_RAW_BYTES = 700000"
+    },
+    {
+      "fact": "Content scripts cannot open the OS file picker without user activation; File objects can be assigned to input.files via DataTransfer",
+      "used_by": "content.js attachFiles()"
+    }
+  ],
+  "removed": {
+    "chrono": "RUSTSEC-2026-0543 unmaintained; replaced by jiff",
+    "dtolnay/rust-toolchain": "CI uses `rustup toolchain install`, which honours rust-toolchain.toml"
+  },
+  "toolchain": {
+    "rustc": "1.100.1",
+    "why": "gpui-macros 0.3.0 uses str::trim_prefix, stable only from 1.100; rustc 1.97 fails"
+  }
+}

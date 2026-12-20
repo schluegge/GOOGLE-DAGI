@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "requests": [
+    {
+      "id": "INFRA-001",
+      "status": "pending",
+      "need": "A Windows machine with Chrome signed in to Google AI Mode, to run live recon and smoke tests (M15). CI cannot do this: it has no Google session, and automating sign-in is out of scope.",
+      "unblocks": ["M15-live-calibration"]
+    },
+    {
+      "id": "INFRA-002",
+      "status": "pending",
+      "need": "Repository secret ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN) so .github/workflows/agent.yml can work agent-ready issues.",
+      "unblocks": ["zero-human agent loop"]
+    },
+    {
+      "id": "INFRA-003",
+      "status": "pending",
+      "need": "Apply .github/rulesets/main.json (tools/apply-repo-settings.sh) so required checks, linear history and auto-merge are enforced on main.",
+      "unblocks": ["zero-human agent loop"]
+    }
+  ]
+}

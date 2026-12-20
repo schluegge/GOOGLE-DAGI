@@ -1,0 +1,147 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  rust:
+    name: rust (fmt, clippy -D warnings, tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System libraries for gpui (link step)
+        run: sudo apt-get update -q && sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  contract:
+    name: contract (Rust frames -> background.js, cross-file consistency)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: contract
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: node --check extension/background.js && node --check extension/content.js
+      - name: Emit Rust-side fixtures
+        run: |
+          mkdir -p "$RUNNER_TEMP/ws/.factory"
+          cargo run -q --locked -p dagi-core --example emit_frames -- "$RUNNER_TEMP/ws" > "$RUNNER_TEMP/frames.json"
+          cargo run -q --locked -p dagi-core --example dump_defaults > "$RUNNER_TEMP/defaults.json"
+      - run: node tools/ci/check-consistency.mjs "$RUNNER_TEMP/defaults.json"
+      - run: DF_FRAMES="$RUNNER_TEMP/frames.json" node --test tests/js/background.test.mjs
+
+  browser:
+    name: browser (content.js in Chromium fixtures)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/js/package-lock.json
+      - run: npm ci
+        working-directory: tests/js
+      - run: npx playwright install --with-deps chromium
+        working-directory: tests/js
+      - run: node --test tests/js/content.playwright.test.mjs
+
+  windows:
+    name: windows (cockpit check, installer AST + analyzer)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+        shell: pwsh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows
+      - run: cargo check --workspace --locked
+      - name: Installer parses and passes PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD/bootstrap/Install-GoogleDagi.ps1", [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | Format-List; exit 1 }
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { Install-Module PSScriptAnalyzer -Scope CurrentUser -Force }
+          $issues = Invoke-ScriptAnalyzer -Path bootstrap/Install-GoogleDagi.ps1 -Severity Error,Warning -ExcludeRule PSAvoidUsingWriteHost
+          if ($issues) { $issues | Format-Table -AutoSize; exit 1 }
+
+  hygiene:
+    name: hygiene (cargo-deny, shellcheck, actionlint, duplication)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+      - run: shellcheck tools/ci/*.sh tools/*.sh
+      - name: actionlint
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Duplication <= 3% (jscpd)
+        run: npx --yes jscpd@5.4.4 --threshold 3 --min-tokens 60 --reporters console --ignore "**/target/**,**/node_modules/**" extension cockpit/src crates
+
+  spec-guard:
+    name: spec-guard (spec and implementation never change together)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: guard
+        run: tools/ci/spec-guard.sh "origin/${{ github.base_ref }}" HEAD
+      - name: Label spec-only changes (never auto-merged)
+        if: steps.guard.outputs.kind == 'spec'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr edit "${{ github.event.pull_request.number }}" --add-label spec-change
+
+  ci-gate:
+    # The single required status check. Rename or add jobs freely; only this name is in the ruleset.
+    name: ci-gate
+    if: always()
+    needs: [rust, contract, browser, windows, hygiene, spec-guard]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: All required jobs succeeded (spec-guard may be skipped outside PRs)
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -e 'to_entries | all(.value.result == "success" or (.key == "spec-guard" and .value.result == "skipped"))'

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "GOOGLE-DAGI Bridge",
+  "version": "14.0.0",
+  "description": "Connects Google AI Mode tabs (udm=50) to the local GOOGLE-DAGI cockpit over Chrome Native Messaging. Not affiliated with Google.",
+  "permissions": ["tabs", "scripting", "nativeMessaging", "storage"],
+  "host_permissions": ["https://www.google.com/*", "https://google.com/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Prime GOOGLE-DAGI tabs" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.google.com/search*", "https://google.com/search*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

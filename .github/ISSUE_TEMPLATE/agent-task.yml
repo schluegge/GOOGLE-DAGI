@@ -1,0 +1,29 @@
+name: Agent task
+description: A unit of work an agent can finish in one PR without human input.
+title: "task: "
+labels: ["agent-ready"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: One or two sentences. What is true when this is done?
+    validations: { required: true }
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Checkable statements. Reference .factory/holdout_scenarios/*.feature or name the test that must exist.
+      placeholder: "- [ ] tests/js/content.playwright.test.mjs covers ...\n- [ ] ci-gate green"
+    validations: { required: true }
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Change kind (spec-guard)
+      options: ["implementation (src, extension, bootstrap)", "specification (holdout scenarios, tests) - never auto-merged"]
+    validations: { required: true }
+  - type: textarea
+    id: context
+    attributes:
+      label: Context, files, constraints
+      description: Paths, links to runs or recon dumps, roadmap milestone id.

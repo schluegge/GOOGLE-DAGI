@@ -1,0 +1,18 @@
+name: Selector drift
+description: AI Mode's page changed; attach a DOM recon dump so SELECTORS.json can be recalibrated.
+title: "selector-drift: "
+labels: ["selector-drift", "agent-ready"]
+body:
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Symptom
+      description: Which step fails (priming, canvas, upload, notebook, capture)? Paste the cockpit log lines.
+    validations: { required: true }
+  - type: textarea
+    id: recon
+    attributes:
+      label: DOM recon dump
+      description: Contents of the newest workspace .factory/DOM_RECON/*.json (no personal data is captured; check before posting).
+      render: json
+    validations: { required: true }

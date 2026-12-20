@@ -1,0 +1,14 @@
+{
+  "name": "google-dagi-js-tests",
+  "private": true,
+  "type": "module",
+  "description": "Contract and browser tests for the GOOGLE-DAGI extension.",
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "test:background": "node --test background.test.mjs",
+    "test:browser": "node --test content.playwright.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

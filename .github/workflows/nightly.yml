@@ -1,0 +1,107 @@
+name: nightly
+
+# Self-maintenance: every failure becomes a deduplicated `agent-ready` issue that
+# .github/workflows/agent.yml can pick up. No human needs to read the logs first.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutation:
+    name: mutation gate (dagi-core >= 85%)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants
+      - run: cargo install --locked cargo-mutants@27.1.0
+      # Do NOT set CARGO_TARGET_DIR here: parallel mutant builds would share one target dir
+      # and run each other's binaries, which silently inflates the "missed" count.
+      - run: cargo mutants -p dagi-core --no-shuffle -j 4 -o "$RUNNER_TEMP/mutants"
+        continue-on-error: true
+      - id: gate
+        run: tools/ci/mutation-gate.sh "$RUNNER_TEMP/mutants/mutants.out" 85
+      - name: File survivors as an agent task
+        if: failure() && steps.gate.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Nightly mutation testing of \`dagi-core\` is below the 85% kill-rate gate."
+            echo
+            echo "Add or strengthen tests (implementation PR: tests live in \`src\`) so these mutants are caught:"
+            echo
+            printf '\x60\x60\x60\n'
+            head -n 80 "$RUNNER_TEMP/mutants/mutants.out/missed.txt"
+            printf '\x60\x60\x60\n'
+            echo
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > "$RUNNER_TEMP/body.md"
+          tools/ci/file-issue.sh "nightly: mutation kill rate below 85%" "$RUNNER_TEMP/body.md" agent-ready,nightly
+
+  toolchain-canary:
+    name: toolchain canary (latest stable Rust)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - id: test
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          rustc --version | tee "$RUNNER_TEMP/rustc.txt"
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+      - name: Propose or report
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.test.outcome }}
+        run: |
+          stable=$(awk '{print $2}' "$RUNNER_TEMP/rustc.txt" 2>/dev/null || echo unknown)
+          pinned=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          [ "$stable" = "$pinned" ] && exit 0
+          if [ "$OUTCOME" = "success" ]; then
+            printf 'Stable Rust %s passes clippy -D warnings and all tests. Bump \x60rust-toolchain.toml\x60 channel from %s to %s and update \x60.factory/REUSE_LEDGER.json\x60.\n' "$stable" "$pinned" "$stable" > "$RUNNER_TEMP/body.md"
+            tools/ci/file-issue.sh "nightly: bump Rust toolchain to $stable" "$RUNNER_TEMP/body.md" agent-ready,nightly
+          else
+            printf 'Stable Rust %s breaks the build or tests (pinned: %s). Investigate and make the code compatible without lowering lint levels.\nRun: %s/%s/actions/runs/%s\n' "$stable" "$pinned" "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}" > "$RUNNER_TEMP/body.md"
+            tools/ci/file-issue.sh "nightly: Rust $stable breaks the build" "$RUNNER_TEMP/body.md" agent-ready,nightly
+          fi
+
+  dependency-canary:
+    name: dependency canary (cargo update + cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev
+      - run: rustup toolchain install
+      - run: cargo install --locked cargo-deny@0.22.3
+      - id: deny
+        run: cargo deny check
+        continue-on-error: true
+      - id: update
+        run: cargo update && cargo test --workspace
+        continue-on-error: true
+      - name: Report
+        if: steps.deny.outcome == 'failure' || steps.update.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'Dependency canary failed (cargo-deny: %s, cargo update + tests: %s). Fix forward: upgrade or replace the dependency; never add an advisory ignore without a dated reason in deny.toml.\nRun: %s/%s/actions/runs/%s\n' \
+            "${{ steps.deny.outcome }}" "${{ steps.update.outcome }}" "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}" > "$RUNNER_TEMP/body.md"
+          tools/ci/file-issue.sh "nightly: dependency canary failed" "$RUNNER_TEMP/body.md" agent-ready,nightly

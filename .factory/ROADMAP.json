@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "current": "v14.0.0",
+  "milestones": [
+    {
+      "id": "M14-attachments-notebooks",
+      "status": "done",
+      "summary": "Per-node context packs as attachments, per-role notebooks, fresh thread per node, selector registry + DOM recon, lessons loop. Loopback IPC hub authenticated with a per-session token.",
+      "acceptance": [
+        "attachments.feature",
+        "notebooks.feature",
+        "recon.feature",
+        "lessons.feature",
+        "ipc-security.feature"
+      ]
+    },
+    {
+      "id": "M15-live-calibration",
+      "status": "blocked",
+      "blocked_on": "INFRA-001",
+      "summary": "Run recon against live AI Mode, commit calibrated SELECTORS.json defaults and recon fixtures for the Playwright suite.",
+      "acceptance": [
+        "recon.feature"
+      ]
+    },
+    {
+      "id": "M16-role-tabs",
+      "status": "planned",
+      "summary": "Dedicated reviewer-N / researcher-N / visual-qa-N tab pools; APPROVE/REJECT loop returns rejected nodes to Healing; researcher output merges into REUSE_LEDGER.json.",
+      "acceptance": [
+        "review-loop.feature"
+      ]
+    },
+    {
+      "id": "M17-visual-qa",
+      "status": "planned",
+      "summary": "Screenshot capture (xcap, Apache-2.0) attached as PNG for visual review nodes.",
+      "acceptance": []
+    },
+    {
+      "id": "M18-instruction-ab",
+      "status": "planned",
+      "summary": "A/B role instruction versions against first-try pass rate and heal counts from TELEMETRY.jsonl.",
+      "acceptance": []
+    }
+  ]
+}

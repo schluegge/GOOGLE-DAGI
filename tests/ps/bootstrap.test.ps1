@@ -260,6 +260,127 @@ try {
     Assert-True ($InstallerText -match "'content\.js', 'cdp_shim\.js'") 'build hash covers the embedded page scripts'
     Assert-True ($InstallerText -match "'extension\\cdp_shim\.js'") 'repo check requires cdp_shim.js'
 
+    # Self-updating launcher: checks run before a new build replaces the last good one.
+    $Quick = Get-CheckArgumentList -Checks 'Quick'
+    Assert-True (($Quick -join ' ') -eq 'test --release --locked -p dagi-core -p dagi-api -p dagi-mcp') "quick checks test the core crates ($($Quick -join ' '))"
+    Assert-True ((Get-CheckArgumentList -Checks 'Full') -contains '--workspace') 'full checks test the whole workspace'
+    Assert-True ((Get-CheckArgumentList -Checks 'None').Count -eq 0) 'no checks gives no cargo call'
+
+    # Promotion keeps builds side by side; the cockpit runs from the promoted copy.
+    $BuildsDir = Join-Path $Tmp 'builds'
+    New-Item -ItemType Directory -Path $BuildsDir | Out-Null
+    Assert-True ($null -eq (Get-CurrentCockpitBuild -BuildsDir $BuildsDir)) 'no promoted build yet'
+    $Built = Join-Path $Tmp 'target/release/dagi-cockpit.exe'
+    New-Item -ItemType Directory -Path (Split-Path -Path $Built -Parent) -Force | Out-Null
+    $Ids = [System.Collections.Generic.List[string]]::new()
+    foreach ($N in 1..4) {
+        [IO.File]::WriteAllText($Built, "build $N", $Utf8NoBom)
+        $Rec = Publish-CockpitBuild -SourceExe $Built -BuildsDir $BuildsDir -BuildHash ('{0:d64}' -f $N) -Commit ('{0}' -f ("$N" * 40)) -Checks 'Quick' -Keep 3
+        $Ids.Add($Rec['id'])
+        Start-Sleep -Milliseconds 5
+    }
+    $Now = Get-CurrentCockpitBuild -BuildsDir $BuildsDir
+    Assert-True ($Now['id'] -eq $Ids[3] -and $Now['hash'] -eq ('{0:d64}' -f 4)) "current.json points at the newest build ($($Now['id']))"
+    Assert-True ($Now['id'] -match '^\d{8}-\d{9}-4444444$') "build id is time-ordered with the short commit ($($Now['id']))"
+    Assert-True ([IO.File]::ReadAllText($Now['exe']) -eq 'build 4') 'promoted exe is a copy of the new build'
+    Assert-True ($Now['exe'] -ne $Built) 'cockpit never runs from cargo output'
+    $Dirs = @(Get-ChildItem -LiteralPath $BuildsDir -Directory | ForEach-Object Name)
+    Assert-True ($Dirs.Count -eq 3 -and $Dirs -notcontains $Ids[0]) "only the newest 3 builds are kept ($($Dirs -join ', '))"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $BuildsDir 'current.json.tmp'))) 'pointer write leaves no temporary file'
+    Remove-Item -LiteralPath $Now['exe']
+    Assert-True ($null -eq (Get-CurrentCockpitBuild -BuildsDir $BuildsDir)) 'a promoted build whose exe is gone is not used'
+    [IO.File]::WriteAllText((Join-Path $BuildsDir 'current.json'), '{ not json', $Utf8NoBom)
+    Assert-True ($null -eq (Get-CurrentCockpitBuild -BuildsDir $BuildsDir 3>$null)) 'an unreadable pointer is ignored'
+
+    # One update at a time.
+    $LockPath = Join-Path $Tmp '.update.lock'
+    $L1 = Enter-UpdateLock -Path $LockPath
+    $L2 = Enter-UpdateLock -Path $LockPath
+    Assert-True ($null -ne $L1 -and $null -eq $L2) 'a second update cannot take the lock'
+    $L1.Dispose()
+    $L3 = Enter-UpdateLock -Path $LockPath
+    Assert-True ($null -ne $L3) 'the lock is free again after the first update ends'
+    $L3.Dispose()
+
+    # Shortcut and nightly task command lines run the clone's own launcher, visibly.
+    Assert-True ((ConvertTo-CommandLineArgument -Value '-Checks') -eq '-Checks') 'plain argument stays unquoted'
+    Assert-True ((ConvertTo-CommandLineArgument -Value 'E:\Dark Factory\') -eq '"E:\Dark Factory"') 'argument with a space is quoted without a trailing backslash'
+    $Opts = Get-LauncherOptionList -Workspace 'E:\my ws' -WorkerTabs 5 -BridgePort 49300 -Checks 'Full' -DisableShadowGit
+    Assert-True (($Opts -join '|') -eq '-Workspace|E:\my ws|-WorkerTabs|5|-BridgePort|49300|-Checks|Full|-DisableShadowGit') "launcher options ($($Opts -join '|'))"
+    Assert-True (@(Get-LauncherOptionList) -notcontains '-Workspace') 'no workspace option unless one was given'
+    $LaunchLine = Get-LauncherArgumentString -SourceDir 'E:\DarkFactoryBuild\src\GOOGLE DAGI' -Options $Opts
+    Assert-True ($LaunchLine -match '-File "E:\\DarkFactoryBuild\\src\\GOOGLE DAGI[\\/]bootstrap[\\/]Get-GoogleDagi\.ps1"') "launcher runs the clone's Get-GoogleDagi.ps1 ($LaunchLine)"
+    Assert-True ($LaunchLine -match '-SourceDir "E:\\DarkFactoryBuild\\src\\GOOGLE DAGI"' -and $LaunchLine -match '-Workspace "E:\\my ws"') 'launcher paths are quoted'
+    Assert-True (-not ($LaunchLine -match 'WindowStyle')) 'shortcut opens a normal window'
+    $TaskLine = Get-LauncherArgumentString -SourceDir 'E:\src' -Options (@($Opts) + '-NoLaunch') -Minimized
+    Assert-True ($TaskLine -match '-WindowStyle Minimized' -and -not ($TaskLine -match 'Hidden') -and $TaskLine.EndsWith('-NoLaunch')) "nightly run is minimized, never hidden, and does not launch ($TaskLine)"
+    Assert-True ((Get-NightlyTaskName) -eq 'GOOGLE-DAGI nightly update') 'nightly task name'
+
+    # Get-GoogleDagi forwards everything it was given to the installer.
+    $Bound = [ordered]@{ Workspace = 'E:\ws'; Checks = 'None'; NightlyAt = '04:30'; RegisterNightlyUpdate = [switch]$true; NoLaunch = [switch]$false; ChromeUserDataDir = '' }
+    $Fwd = Get-InstallerArgumentList -Installer 'E:\src\bootstrap\Install-GoogleDagi.ps1' -SourceDir 'E:\src' -Bound $Bound
+    $FwdLine = $Fwd -join '|'
+    Assert-True ($FwdLine -match '-RepoRoot\|E:\\src' -and $FwdLine -match '-Checks\|None' -and $FwdLine -match '-NightlyAt\|04:30' -and $FwdLine -match '-RegisterNightlyUpdate') "launcher options reach the installer ($FwdLine)"
+    Assert-True (-not ($FwdLine -match 'NoLaunch|ChromeUserDataDir')) 'unset switches and empty values are not forwarded'
+
+    # Local release packaging (uploaded with gh, no Actions).
+    $Version = Get-WorkspaceVersion -CargoToml (Join-Path $RepoRoot 'Cargo.toml')
+    $ManifestVersion = (Get-Content -LiteralPath (Join-Path $RepoRoot 'extension/manifest.json') -Raw | ConvertFrom-Json).version
+    Assert-True ($Version -match '^\d+\.\d+\.\d+$' -and $Version -eq $ManifestVersion) "workspace version read ($Version)"
+    Assert-True ((Get-ReleaseTag -Version '14.0.0' -Commit ('ab12cd3' + ('0' * 33))) -eq 'v14.0.0-gab12cd3') 'release tag names the version and short commit'
+    $Threw = $false
+    try { $null = Get-ReleaseTag -Version '14.0.0' -Commit '' } catch { $Threw = $true }
+    Assert-True $Threw 'release tag needs a commit'
+    [IO.File]::WriteAllText($Built, 'release build', $Utf8NoBom)
+    $Rel = Publish-CockpitBuild -SourceExe $Built -BuildsDir $BuildsDir -BuildHash ('{0:d64}' -f 9) -Commit ('9' * 40) -Checks 'Quick'
+    $RelDir = Join-Path $Tmp 'releases'
+    New-Item -ItemType Directory -Path $RelDir | Out-Null
+    $Pkg = Build-ReleasePackage -Build $Rel -RepoRoot $RepoRoot -OutDir $RelDir -Tag 'v14.0.0-g9999999'
+    Assert-True ($Pkg.Count -eq 2 -and (Split-Path -Path $Pkg[0] -Leaf) -eq 'google-dagi-v14.0.0-g9999999-windows-x64.zip') "release zip name ($($Pkg[0]))"
+    Assert-True ((Read-Sha256File -Path $Pkg[1]) -eq (Get-FileHash -LiteralPath $Pkg[0] -Algorithm SHA256).Hash.ToLowerInvariant()) 'checksum file matches the zip'
+    $Unzip = Join-Path $Tmp 'unzip'
+    Expand-Archive -LiteralPath $Pkg[0] -DestinationPath $Unzip
+    $Entries = @(Get-ChildItem -LiteralPath $Unzip -Recurse -File | ForEach-Object { [IO.Path]::GetRelativePath($Unzip, $_.FullName) -replace '\\', '/' } | Sort-Object)
+    Assert-True (($Entries -join ',') -eq 'bootstrap/Get-GoogleDagi.ps1,bootstrap/Install-GoogleDagi.ps1,BUILD.json,dagi-cockpit.exe,extension/background.js,extension/content.js,extension/manifest.json') "release contents ($($Entries -join ','))"
+    Assert-True (-not ((Get-Content -LiteralPath (Join-Path $Unzip 'extension/manifest.json') -Raw) -match '"key"')) "release extension carries no machine's key"
+    Assert-True ((Get-Content -LiteralPath (Join-Path $Unzip 'BUILD.json') -Raw | ConvertFrom-Json).commit -eq ('9' * 40)) 'BUILD.json names the commit'
+    Assert-True (@(Get-ChildItem -LiteralPath $RelDir -Directory).Count -eq 0) 'staging folder is removed'
+
+    if (Get-Command 'git' -ErrorAction SilentlyContinue) {
+        # A release must match a pushed commit exactly.
+        $Origin = Join-Path $Tmp 'rel-origin.git'
+        $Work = Join-Path $Tmp 'rel-work'
+        & git init -q --bare $Origin
+        & git init -q $Work
+        & git -C $Work -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
+        $C1 = Get-HeadCommit -RepoRoot $Work
+        Assert-True ($C1 -match '^[0-9a-f]{40}$') 'head commit read'
+        Assert-True ((Get-HeadCommit -RepoRoot (Join-Path $Tmp 'elsewhere')) -eq '') 'no commit outside a clone'
+        $Threw = $false
+        try { Confirm-ReleasableSource -RepoRoot $Work -Commit $C1 } catch { $Threw = $_.Exception.Message -match 'not on any remote' }
+        Assert-True $Threw 'an unpushed commit is not released'
+        & git -C $Work remote add origin $Origin
+        & git -C $Work push -q origin HEAD:main 2>$null
+        & git -C $Work fetch -q origin
+        $Threw = $false
+        try { Confirm-ReleasableSource -RepoRoot $Work -Commit $C1 } catch { $Threw = $true }
+        Assert-True (-not $Threw) 'a pushed, clean commit can be released'
+        $Threw = $false
+        try { Confirm-ReleasableSource -RepoRoot $Work -Commit ('0' * 40) } catch { $Threw = $_.Exception.Message -match 'mismatched' }
+        Assert-True $Threw 'a build from another commit is not released'
+        [IO.File]::WriteAllText((Join-Path $Work 'f.txt'), 'x', $Utf8NoBom)
+        & git -C $Work add f.txt
+        $Threw = $false
+        try { Confirm-ReleasableSource -RepoRoot $Work -Commit $C1 } catch { $Threw = $_.Exception.Message -match 'local changes' }
+        Assert-True $Threw 'local changes block a release'
+    }
+
+    # The launcher keeps going offline, and the installer launches the promoted build.
+    $GetterText = Get-Content -LiteralPath $Getter -Raw
+    Assert-True ($GetterText -match 'Could not update \$SourceDir, continuing') 'a failed pull does not stop the launcher'
+    Assert-True ($InstallerText -match "\`$CockpitExe = \`$Current\['exe'\]") 'native host and launch use the promoted build'
+    Assert-True ($InstallerText -match 'failed_build_sha256') 'sources that already failed are not rebuilt on every launch'
+
     # Drive probing never throws and returns plain paths.
     $Drives = @(Get-FixedDataDrive -MinFree 1)
     Assert-True (@($Drives | Where-Object { $_ -isnot [string] }).Count -eq 0) 'fixed-drive probe returns strings'

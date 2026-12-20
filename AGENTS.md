@@ -38,6 +38,8 @@ cargo run -q --locked -p dagi-core --example emit_frames -- /tmp/dagi-ws > /tmp/
 cargo run -q --locked -p dagi-core --example dump_defaults > /tmp/defaults.json
 node tools/ci/check-consistency.mjs /tmp/defaults.json
 DF_FRAMES=/tmp/frames.json node --test tests/js/background.test.mjs
+cargo build -q --locked -p dagi-api --example api_dispatch
+DF_API_DISPATCH=target/debug/examples/api_dispatch node --test tests/js/api-adapter.test.mjs
 ```
 
 ```bash

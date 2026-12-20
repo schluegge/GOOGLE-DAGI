@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/dagi-core", "crates/dagi-api", "crates/dagi-mcp", "cockpit"]
 
 [workspace.package]
-version = "14.0.0"
+version = "14.0.1"
 edition = "2021"
 # Verified floor: gpui-macros 0.3.0 needs str::trim_prefix (fails on 1.97, builds on 1.100.1).
 rust-version = "1.100"

@@ -91,7 +91,14 @@ try {
     & (Join-Path $PSHOME 'pwsh') @Forward
     exit $LASTEXITCODE
 } catch {
-    $Message = "GOOGLE-DAGI SOURCE SETUP FAILURE $(Get-Date -Format o)`n$($_.Exception.Message)"
+    $Runtime = [System.Runtime.InteropServices.RuntimeInformation]
+    $Message = @(
+        "GOOGLE-DAGI SOURCE SETUP FAILURE $(Get-Date -Format o)"
+        "Error: $($_.Exception.Message)"
+        "Where: $("$($_.InvocationInfo.PositionMessage)".Trim())"
+        "Stack: $("$($_.ScriptStackTrace)".Trim())"
+        "Host: PowerShell $($PSVersionTable.PSVersion) | $($Runtime::OSDescription) | $($Runtime::OSArchitecture)"
+    ) -join "`n"
     Write-Host $Message -ForegroundColor Red
     try {
         $Message | Set-Clipboard

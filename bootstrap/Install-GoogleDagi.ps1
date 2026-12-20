@@ -90,6 +90,7 @@ function Resolve-WritableBuildRoot {
         $Candidate = Join-Path $DriveRoot 'DarkFactoryBuild\google-dagi'
         if (Test-DirectoryWritable -DirPath $Candidate) { return $Candidate }
     }
+    if (-not $env:LOCALAPPDATA) { throw 'No fixed data drive with more than 5 GB free, and LOCALAPPDATA is not set.' }
     $Fallback = Join-Path $env:LOCALAPPDATA 'DarkFactoryBuild\google-dagi'
     if (Test-DirectoryWritable -DirPath $Fallback) { return $Fallback }
     throw 'No writable volume with more than 5 GB free was found.'
@@ -125,9 +126,19 @@ function Invoke-NativeChecked {
     return $Out
 }
 
+function Get-VsWherePath {
+    # vswhere ships with every Visual Studio 2017+ installer under Program Files (x86), ARM64
+    # included. Never build a path from an environment variable that may be unset.
+    foreach ($Base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles) | Where-Object { $_ }) {
+        $Candidate = Join-Path $Base 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $Candidate) { return $Candidate }
+    }
+    return ''
+}
+
 function Test-MsvcBuildTools {
-    $VsWhere = Join-Path "${env:ProgramFiles(x86)}" 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (-not (Test-Path -LiteralPath $VsWhere)) { return $false }
+    $VsWhere = Get-VsWherePath
+    if (-not $VsWhere) { return $false }
     $Install = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     return -not [string]::IsNullOrWhiteSpace("$Install")
 }
@@ -274,8 +285,14 @@ function Publish-FailureReport {
     )
     $Lines = [System.Collections.Generic.List[string]]::new()
     $Lines.Add('GOOGLE-DAGI BOOTSTRAP FAILURE ' + (Get-Date -Format o))
-    $Lines.Add('Script line: ' + $ErrorRecord.InvocationInfo.ScriptLineNumber)
-    $Lines.Add($ErrorRecord.Exception.Message)
+    $Lines.Add('Step: ' + $script:Step)
+    $Lines.Add('Error: ' + $ErrorRecord.Exception.Message)
+    $Position = "$($ErrorRecord.InvocationInfo.PositionMessage)".Trim()
+    if ($Position) { $Lines.Add('Where: ' + ($Position -replace '\r?\n', "`n       ")) }
+    $Stack = "$($ErrorRecord.ScriptStackTrace)".Trim()
+    if ($Stack) { $Lines.Add('Stack: ' + ($Stack -replace '\r?\n', "`n       ")) }
+    $Runtime = [System.Runtime.InteropServices.RuntimeInformation]
+    $Lines.Add("Host: PowerShell $($PSVersionTable.PSVersion) | $($Runtime::OSDescription) | $($Runtime::OSArchitecture)")
     if ($CompileLog -and (Test-Path -LiteralPath $CompileLog)) {
         $Log = Get-Content -LiteralPath $CompileLog
         $Lines.Add('--- compiler log: first 15 lines ---')
@@ -301,10 +318,12 @@ function Publish-FailureReport {
 
 $FactoryDir = ''
 $CompileLog = ''
+$script:Step = 'self-check'
 try {
     if ($PSCommandPath) { Test-PowerShellAstClean -FilePath $PSCommandPath }
     if (-not $IsWindows) { throw 'This installer targets Windows (Chrome Native Messaging registration uses HKCU).' }
 
+    $script:Step = 'locate repository'
     if ([string]::IsNullOrWhiteSpace($RepoRoot)) { $RepoRoot = Split-Path -Path $PSScriptRoot -Parent }
     $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
     foreach ($Required in @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension\manifest.json', 'extension\background.js', 'extension\content.js')) {
@@ -312,6 +331,7 @@ try {
     }
 
     # 1. Volume anchoring
+    $script:Step = 'choose build drive'
     $Root = Resolve-WritableBuildRoot
     if ([string]::IsNullOrWhiteSpace($Workspace)) { $Workspace = Join-Path $Root 'workspace' }
     $Forbidden = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
@@ -334,6 +354,7 @@ try {
     Write-Host "[1/5] Build root: $Root | Workspace: $Workspace" -ForegroundColor Cyan
 
     # 2. Prerequisites and toolchain (MSVC first: rustup's installer expects it)
+    $script:Step = 'check prerequisites'
     if (-not (Test-ChromeInstalled)) {
         Write-Warning 'Google Chrome was not found in the usual locations. Install it before loading the extension; the native host is registered for Chrome.'
     }
@@ -341,10 +362,13 @@ try {
         Write-Warning 'git was not found, so shadow-git checkpoints are off for this run. Install Git for Windows to enable them.'
         $DisableShadowGit = [switch]$true
     }
+    $script:Step = 'MSVC C++ Build Tools'
     Initialize-MsvcBuildTools
+    $script:Step = 'Rust toolchain'
     Initialize-RustToolchain -Root $Root -RepoRoot $RepoRoot
 
     # 3. Hash-gated build
+    $script:Step = 'build dagi-cockpit'
     $CockpitExe = Join-Path $env:CARGO_TARGET_DIR 'release\dagi-cockpit.exe'
     $HashInputs = @(
         Get-ChildItem -LiteralPath $RepoRoot -File | Where-Object { $_.Name -in @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }
@@ -364,6 +388,7 @@ try {
     }
 
     # 4. Extension deployment with a stable ID
+    $script:Step = 'deploy extension'
     Write-Host '[3/5] Deploying Chrome extension...' -ForegroundColor Cyan
     $Identity = Get-ExtensionIdentity -IdentityFile (Join-Path $Root 'extension_identity.json')
     foreach ($Js in @('background.js', 'content.js')) {
@@ -374,6 +399,7 @@ try {
     Write-Utf8LfText -Path (Join-Path $ExtDir 'manifest.json') -Content ($Manifest | ConvertTo-Json -Depth 8)
 
     # 5. Native messaging host
+    $script:Step = 'register native messaging host'
     Write-Host '[4/5] Registering native messaging host...' -ForegroundColor Cyan
     $GitMode = if ($DisableShadowGit) { 'no-git' } else { 'use-git' }
     $Bat = Join-Path $ExtDir 'launch_native_host.bat'
@@ -393,6 +419,7 @@ try {
     Set-ItemProperty -Path $RegKey -Name '(Default)' -Value $NmhPath
 
     # 6. Launch
+    $script:Step = 'launch cockpit'
     if (-not $NoLaunch) {
         Write-Host '[5/5] Launching cockpit...' -ForegroundColor Cyan
         Start-Process -FilePath $CockpitExe -ArgumentList @("`"$Workspace`"", $GitMode, "$WorkerTabs", "$BridgePort") -WorkingDirectory $Workspace

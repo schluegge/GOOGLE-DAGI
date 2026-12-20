@@ -17,7 +17,8 @@ function makeChrome() {
   let nativeListener = null;
   let nextTabId = 100;
   const tabs = new Map();
-  const ev = () => ({ addListener() {}, removeListener() {} });
+  const listeners = {};
+  const ev = (name) => ({ addListener(fn) { (listeners[name] ||= []).push(fn); }, removeListener() {} });
   const chrome = {
     storage: { local: { get: async () => ({}), set: async () => {} } },
     runtime: {
@@ -26,12 +27,12 @@ function makeChrome() {
         onDisconnect: { addListener() {} },
         postMessage: (m) => sentToRust.push(m)
       }),
-      onMessage: ev(), onStartup: ev(), onInstalled: ev()
+      onMessage: ev("runtimeMessage"), onStartup: ev("startup"), onInstalled: ev("installed")
     },
-    action: { onClicked: ev() },
+    action: { onClicked: ev("action") },
     scripting: { executeScript: async () => [] },
     tabs: {
-      onRemoved: ev(), onUpdated: ev(),
+      onRemoved: ev("removed"), onUpdated: ev("updated"),
       create: async ({ url }) => { const id = nextTabId++; tabs.set(id, { id, url, status: "complete" }); return { id }; },
       update: async (id, props) => { Object.assign(tabs.get(id), props); return tabs.get(id); },
       get: (id, cb) => {
@@ -46,7 +47,8 @@ function makeChrome() {
       }
     }
   };
-  return { chrome, sentToRust, sentToTabs, feed: (m) => nativeListener(m) };
+  const fire = (name, ...args) => (listeners[name] || []).forEach((fn) => fn(...args));
+  return { chrome, sentToRust, sentToTabs, tabs, fire, feed: (m) => nativeListener(m) };
 }
 
 function loadBackground() {
@@ -124,4 +126,110 @@ test("selector registry and notebook map are applied to priming", async () => {
     ["architect", "DF demo - architect", 7],
     ["worker-1", "DF demo - worker", 7]
   ]);
+});
+
+// ---------- E1/E2: per-role priming, utility tab, notebook provisioning ----------
+
+function attachFrames(forMsgId, files) {
+  const frames = [{ type: "ATTACH_MANIFEST", forMsgId, compactPrompt: "", freshThread: false,
+    attachments: files.map((f, i) => ({ id: `a${i}`, name: f.name, mime: "text/markdown", size: Buffer.byteLength(f.text), sha256: createHash("sha256").update(f.text).digest("hex") })) }];
+  files.forEach((f, i) => {
+    const m = frames[0].attachments[i];
+    frames.push({ type: "ATTACH_BEGIN", forMsgId, attId: m.id, name: m.name, mime: m.mime, size: m.size, sha256: m.sha256, chunks: 1 });
+    frames.push({ type: "ATTACH_CHUNK", forMsgId, attId: m.id, seq: 0, data: Buffer.from(f.text).toString("base64") });
+    frames.push({ type: "ATTACH_END", forMsgId, attId: m.id });
+  });
+  return frames;
+}
+
+test("PRIME_ROLES primes only the listed roles and never the utility tab", async () => {
+  const env = loadBackground();
+  env.feed({ type: "NOTEBOOK_MAP", notebooks: { worker: "DF demo - worker" } });
+  await settle();
+  env.feed({ type: "PRIME_ROLES", roles: ["worker-2", "provisioner"], useCanvas: true });
+  await settle(300);
+  const primes = env.sentToTabs.filter((s) => s.msg.type === "PRIME_TAB").map((s) => s.msg);
+  assert.deepEqual(primes.map((p) => [p.role, p.notebook, p.armCanvas]), [["worker-2", "DF demo - worker", true]]);
+  assert.equal(env.tabs.size, 1);
+});
+
+test("auth probe and recon share one utility tab, opened once even when asked concurrently", async () => {
+  const env = loadBackground();
+  env.feed({ type: "AUTH_PROBE" });
+  env.feed({ type: "RECON_REQUEST", role: "provisioner" });
+  await settle(400);
+  assert.equal(env.tabs.size, 1, "one utility tab");
+  const sent = env.sentToTabs.map((s) => [s.msg.type, s.msg.role || ""]);
+  assert.deepEqual(sent.filter(([t]) => t === "ASSIGN_ROLE"), [["ASSIGN_ROLE", "provisioner"]]);
+  assert.ok(sent.some(([t]) => t === "AUTH_PROBE"));
+  assert.ok(sent.some(([t, r]) => t === "RECON_DUMP" && r === "provisioner"));
+  const tabIds = new Set(env.sentToTabs.map((s) => s.tabId));
+  assert.equal(tabIds.size, 1);
+});
+
+test("a system recon with no role tabs falls back to the utility tab", async () => {
+  const env = loadBackground();
+  env.feed({ type: "RECON_REQUEST", role: "system" });
+  await settle(300);
+  assert.ok(env.sentToTabs.some((s) => s.msg.type === "RECON_DUMP" && s.msg.role === "provisioner"));
+});
+
+test("PROVISION_NOTEBOOK reaches the utility tab with its staged sources", async () => {
+  const env = loadBackground();
+  for (const f of attachFrames("prov-worker-1", [{ name: "VISION.md", text: "# Vision\n" }, { name: "LESSONS.md", text: "# Lessons\n" }])) env.feed(f);
+  await settle(100);
+  env.feed({ type: "PROVISION_NOTEBOOK", msgId: "prov-worker-1", role: "worker", notebook: "DF demo - worker", setInstructions: true, instructions: "Be exact.\n", removeSources: ["OLD.md"] });
+  await settle(400);
+  const job = env.sentToTabs.find((s) => s.msg.type === "PROVISION_NOTEBOOK").msg;
+  assert.equal(job.notebook, "DF demo - worker");
+  assert.equal(job.resume, false);
+  assert.deepEqual(job.removeSources, ["OLD.md"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(job.files.map((f) => [f.name, bytesOf(f).toString()]))), [["VISION.md", "# Vision\n"], ["LESSONS.md", "# Lessons\n"]]);
+});
+
+test("a corrupted source fails provisioning at the transport step without touching the page", async () => {
+  const env = loadBackground();
+  const frames = attachFrames("prov-architect-2", [{ name: "VISION.md", text: "# Vision\n" }]);
+  frames.find((f) => f.type === "ATTACH_CHUNK").data = Buffer.from("tampered").toString("base64");
+  for (const f of frames) env.feed(f);
+  await settle(100);
+  env.feed({ type: "PROVISION_NOTEBOOK", msgId: "prov-architect-2", role: "architect", notebook: "DF demo - architect", instructions: "x", removeSources: [] });
+  await settle(300);
+  const reply = env.sentToRust.find((m) => m.type === "NOTEBOOK_PROVISIONED");
+  assert.equal(reply.msgId, "prov-architect-2");
+  assert.equal(reply.nodeId, "architect");
+  const content = JSON.parse(reply.content);
+  assert.equal(content.ok, false);
+  assert.equal(content.step, "transport");
+  assert.ok(!env.sentToTabs.some((s) => s.msg.type === "PROVISION_NOTEBOOK"));
+});
+
+test("a page load mid-provisioning re-delivers the job until the tab answers", async () => {
+  const env = loadBackground();
+  for (const f of attachFrames("prov-worker-3", [])) env.feed(f);
+  env.feed({ type: "PROVISION_NOTEBOOK", msgId: "prov-worker-3", role: "worker", notebook: "DF demo - worker", instructions: "x", removeSources: [] });
+  await settle(300);
+  const tabId = env.sentToTabs.find((s) => s.msg.type === "PROVISION_NOTEBOOK").tabId;
+  env.fire("updated", tabId, { status: "complete" });
+  await settle(300);
+  const jobs = env.sentToTabs.filter((s) => s.msg.type === "PROVISION_NOTEBOOK").map((s) => s.msg.resume);
+  assert.deepEqual(jobs, [false, true]);
+  env.fire("runtimeMessage", { source: "aimode_content", type: "NOTEBOOK_PROVISIONED", msgId: "prov-worker-3", role: "provisioner", content: "{\"ok\":true}" }, { tab: { id: tabId } });
+  env.fire("updated", tabId, { status: "complete" });
+  await settle(300);
+  assert.equal(env.sentToTabs.filter((s) => s.msg.type === "PROVISION_NOTEBOOK").length, 2, "answered jobs are not re-sent");
+  assert.ok(env.sentToRust.some((m) => m.type === "NOTEBOOK_PROVISIONED" && m.msgId === "prov-worker-3"));
+});
+
+test("closing the utility tab fails a running job and never reports TAB_CLOSED", async () => {
+  const env = loadBackground();
+  for (const f of attachFrames("prov-worker-4", [])) env.feed(f);
+  env.feed({ type: "PROVISION_NOTEBOOK", msgId: "prov-worker-4", role: "worker", notebook: "DF demo - worker", instructions: "x", removeSources: [] });
+  await settle(300);
+  const tabId = env.sentToTabs.find((s) => s.msg.type === "PROVISION_NOTEBOOK").tabId;
+  env.fire("removed", tabId);
+  await settle();
+  assert.ok(!env.sentToRust.some((m) => m.type === "TAB_CLOSED"));
+  const reply = env.sentToRust.find((m) => m.type === "NOTEBOOK_PROVISIONED");
+  assert.equal(JSON.parse(reply.content).step, "utility-tab-closed");
 });

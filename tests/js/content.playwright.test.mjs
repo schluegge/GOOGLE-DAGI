@@ -5,6 +5,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
@@ -191,5 +192,262 @@ test("an already-active notebook chip in the prompt bar is not clicked again", a
   const primed = await page.evaluate(() => window.__posted.find((m) => m.type === "TAB_PRIMED"));
   assert.equal(JSON.parse(primed.content).notebookSelected, true);
   assert.equal(await page.evaluate(() => window.__chipClicks), 0, "toggling an active notebook chip would deselect it");
+  await page.close();
+});
+
+// ---------- E1/E2: auth probe, human gates and notebook provisioning ----------
+
+// auth: "in" | "out" | "unknown"; gate: "" | "captcha" | "text"; notebooks: { name: { instructions, sources: { name: text } } }
+function notebookFixture({ auth = "in", gate = "", notebooks = {}, canCreate = true, prompt = true } = {}) {
+  return `<!doctype html><html><body>
+  <nav>
+    <button id="navnb">Notebooks</button>
+    ${auth === "in" ? '<a href="https://accounts.google.com/SignOutOptions?hl=en" aria-label="Google Account: Demo">D</a>' : ""}
+    ${auth === "out" ? '<a href="https://accounts.google.com/ServiceLogin?continue=x">Sign in</a>' : ""}
+  </nav>
+  ${gate === "captcha" ? '<iframe src="https://www.google.com/recaptcha/api2/anchor"></iframe>' : ""}
+  ${gate === "text" ? "<p>Our systems have detected unusual traffic from your computer network.</p>" : ""}
+  <aside id="panel" hidden><div id="list"></div>${canCreate ? '<button id="new">New notebook</button>' : ""}</aside>
+  <section id="nb" hidden>
+    <h2 id="title"></h2>
+    <button aria-label="More options" id="more">&#8942;</button>
+    <div role="menu" id="moremenu" hidden><div role="menuitem" id="edit">Edit instructions</div></div>
+    <ul aria-label="Sources" id="sources"></ul>
+    <button id="add">Add sources</button>
+  </section>
+  ${prompt ? '<form data-prompt-bar><textarea aria-label="Ask anything"></textarea></form>' : ""}
+  <script>
+    window.__nb = { notebooks: ${JSON.stringify(notebooks)}, open: "", creates: 0, uploads: [], removed: [] };
+    const $ = (id) => document.getElementById(id);
+    function el(tag, attrs = {}, text = "") { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); e.textContent = text; return e; }
+    function renderList() {
+      $("list").innerHTML = "";
+      for (const name of Object.keys(window.__nb.notebooks)) {
+        const b = el("button", {}, name);
+        b.addEventListener("click", () => openNotebook(name));
+        $("list").appendChild(b);
+      }
+    }
+    function renderSources() {
+      $("sources").innerHTML = "";
+      const nb = window.__nb.notebooks[window.__nb.open];
+      for (const name of Object.keys(nb.sources)) {
+        const li = el("li", { "data-source-name": name });
+        li.appendChild(el("span", {}, name));
+        const rm = el("button", { "aria-label": "Remove source" }, "Remove");
+        rm.addEventListener("click", () => {
+          const dlg = el("div", { role: "dialog" });
+          dlg.appendChild(el("p", {}, "Delete this source?"));
+          const yes = el("button", {}, "Delete");
+          yes.addEventListener("click", () => { delete nb.sources[name]; window.__nb.removed.push(name); dlg.remove(); renderSources(); });
+          dlg.appendChild(yes);
+          document.body.appendChild(dlg);
+        });
+        li.appendChild(rm);
+        $("sources").appendChild(li);
+      }
+    }
+    function openNotebook(name) {
+      window.__nb.open = name;
+      $("title").textContent = name;
+      $("panel").hidden = true;
+      $("nb").hidden = false;
+      renderSources();
+    }
+    $("navnb").addEventListener("click", () => { $("panel").hidden = false; $("nb").hidden = true; renderList(); });
+    if ($("new")) $("new").addEventListener("click", () => {
+      const dlg = el("div", { role: "dialog" });
+      const input = el("input", { type: "text", placeholder: "Notebook name" });
+      const create = el("button", {}, "Create");
+      create.addEventListener("click", () => {
+        window.__nb.creates += 1;
+        window.__nb.notebooks[input.value] = { instructions: "", sources: {} };
+        dlg.remove();
+        openNotebook(input.value);
+      });
+      dlg.append(input, create);
+      document.body.appendChild(dlg);
+    });
+    $("more").addEventListener("click", () => { $("moremenu").hidden = false; });
+    $("edit").addEventListener("click", () => {
+      $("moremenu").hidden = true;
+      const nb = window.__nb.notebooks[window.__nb.open];
+      const dlg = el("div", { role: "dialog" });
+      const ta = el("textarea", { "aria-label": "Instructions" });
+      ta.value = nb.instructions;
+      const save = el("button", {}, "Save");
+      // Like many editors, the page trims trailing whitespace on save.
+      save.addEventListener("click", () => { nb.instructions = ta.value.replace(/\\s+$/, ""); dlg.remove(); });
+      dlg.append(ta, save);
+      document.body.appendChild(dlg);
+    });
+    $("add").addEventListener("click", () => {
+      const dlg = el("div", { role: "dialog" });
+      const input = el("input", { type: "file", multiple: "" });
+      input.style.display = "none";
+      input.addEventListener("change", () => {
+        const nb = window.__nb.notebooks[window.__nb.open];
+        const files = Array.from(input.files);
+        Promise.all(files.map((f) => f.text().then((t) => { nb.sources[f.name] = t; window.__nb.uploads.push(f.name); })))
+          .then(() => setTimeout(() => { dlg.remove(); renderSources(); }, 200));
+      });
+      dlg.appendChild(input);
+      document.body.appendChild(dlg);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      const dialogs = document.querySelectorAll("[role='dialog']");
+      if (dialogs.length) dialogs[dialogs.length - 1].remove();
+    });
+  </script></body></html>`;
+}
+
+// Served from an intercepted https://www.google.com URL (never fetched): a secure context, as in
+// production, so crypto.subtle is available for the instructions read-back hash.
+async function openFixture(html) {
+  const page = await browser.newPage();
+  await page.route("https://www.google.com/**", (route) => route.request().url().includes("/search")
+    ? route.fulfill({ status: 200, contentType: "text/html", body: html })
+    : route.fulfill({ status: 204, body: "" }));
+  await page.goto("https://www.google.com/search?udm=50");
+  await page.evaluate(() => {
+    window.__posted = [];
+    const stub = {
+      runtime: {
+        sendMessage: (m) => window.__posted.push(JSON.parse(JSON.stringify(m))),
+        onMessage: { addListener: (fn) => { window.__listener = fn; } }
+      }
+    };
+    Object.defineProperty(window, "chrome", { value: stub, configurable: true, writable: true });
+  });
+  await page.addScriptTag({ content: contentJs });
+  return page;
+}
+
+async function waitPosted(page, type, count = 1, timeout = 20000) {
+  await page.waitForFunction(([t, n]) => window.__posted.filter((m) => m.type === t).length >= n, [type, count], { timeout });
+  const all = await page.evaluate((t) => window.__posted.filter((m) => m.type === t), type);
+  return all[count - 1];
+}
+
+const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+const fileSpec = (name, text) => ({ name, mime: "text/markdown", size: Buffer.byteLength(text), chunks: [b64(text)] });
+
+function provisionJob(extra = {}) {
+  return {
+    type: "PROVISION_NOTEBOOK", msgId: "prov-worker-1", role: "worker", notebook: "DF demo - worker",
+    setInstructions: true, instructions: "ROLE: WORKER.\nBe exact.\n", removeSources: [],
+    files: [fileSpec("VISION.md", "# Vision\n"), fileSpec("LESSONS.md", "# Lessons\n")], ...extra
+  };
+}
+
+test("provisioning creates the notebook, writes instructions, uploads sources and reads them back", async () => {
+  const page = await openFixture(notebookFixture());
+  await send(page, { type: "ASSIGN_ROLE", role: "provisioner" });
+  await send(page, provisionJob());
+  const reply = await waitPosted(page, "NOTEBOOK_PROVISIONED");
+  const r = JSON.parse(reply.content);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.step, "done");
+  assert.equal(r.created, true);
+  assert.equal(r.instructionsSha, sha256("ROLE: WORKER.\nBe exact."), "read back, normalised like provision::normalized_instructions");
+  assert.deepEqual([...r.sources].sort(), ["LESSONS.md", "VISION.md"]);
+  assert.equal(reply.msgId, "prov-worker-1");
+  assert.equal(reply.nodeId, "worker");
+  assert.equal(reply.role, "provisioner");
+  const nb = await page.evaluate(() => window.__nb);
+  assert.equal(nb.creates, 1);
+  assert.equal(nb.notebooks["DF demo - worker"].instructions, "ROLE: WORKER.\nBe exact.");
+  assert.deepEqual(nb.notebooks["DF demo - worker"].sources, { "VISION.md": "# Vision\n", "LESSONS.md": "# Lessons\n" });
+  assert.equal(await page.evaluate(() => document.querySelectorAll("[role='dialog']").length), 0, "no dialog left open");
+
+  // A re-delivery of the same work (resume after a page load) creates and uploads nothing new.
+  await send(page, provisionJob({ msgId: "prov-worker-2", resume: true }));
+  const again = JSON.parse((await waitPosted(page, "NOTEBOOK_PROVISIONED", 2)).content);
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.equal(again.created, false);
+  const after = await page.evaluate(() => window.__nb);
+  assert.equal(after.creates, 1);
+  assert.deepEqual(after.uploads.sort(), ["LESSONS.md", "VISION.md"]);
+  await page.close();
+});
+
+test("provisioning an existing notebook replaces changed sources and removes stale ones", async () => {
+  const page = await openFixture(notebookFixture({
+    notebooks: { "DF demo - worker": { instructions: "old", sources: { "VISION.md": "# Old vision\n", "OLD.md": "gone" } } }
+  }));
+  await send(page, provisionJob({ removeSources: ["OLD.md", "VISION.md"], files: [fileSpec("VISION.md", "# Vision v2\n")] }));
+  const r = JSON.parse((await waitPosted(page, "NOTEBOOK_PROVISIONED")).content);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.created, false);
+  assert.deepEqual(r.sources, ["VISION.md"]);
+  const nb = await page.evaluate(() => window.__nb);
+  assert.equal(nb.creates, 0);
+  assert.deepEqual(nb.removed.sort(), ["OLD.md", "VISION.md"]);
+  assert.deepEqual(nb.notebooks["DF demo - worker"].sources, { "VISION.md": "# Vision v2\n" });
+  assert.equal(nb.notebooks["DF demo - worker"].instructions, "ROLE: WORKER.\nBe exact.");
+  await page.close();
+});
+
+test("a missing control fails provisioning at a named step", async () => {
+  const page = await openFixture(notebookFixture({ canCreate: false }));
+  await send(page, provisionJob());
+  const r = JSON.parse((await waitPosted(page, "NOTEBOOK_PROVISIONED")).content);
+  assert.equal(r.ok, false);
+  assert.equal(r.step, "create-notebook");
+  assert.match(r.error, /new-notebook/);
+  await page.close();
+});
+
+test("auth probe reports signed in, signed out and unknown", async () => {
+  for (const [auth, expected] of [["in", true], ["out", false], ["unknown", null]]) {
+    const page = await openFixture(notebookFixture({ auth }));
+    await send(page, { type: "ASSIGN_ROLE", role: "provisioner" });
+    await send(page, { type: "AUTH_PROBE" });
+    const state = await waitPosted(page, "AUTH_STATE");
+    assert.equal(state.role, "provisioner");
+    assert.deepEqual(JSON.parse(state.content), { signedIn: expected, humanGate: "" }, auth);
+    await page.close();
+  }
+});
+
+test("human gates: captcha markers always count, gate text only without the AI Mode prompt", async () => {
+  for (const [opts, expected] of [
+    [{ gate: "captcha" }, "captcha"],
+    [{ gate: "text", prompt: false }, "unusual traffic"],
+    [{ gate: "text", prompt: true }, ""]
+  ]) {
+    const page = await openFixture(notebookFixture(opts));
+    await send(page, { type: "AUTH_PROBE" });
+    const state = JSON.parse((await waitPosted(page, "AUTH_STATE")).content);
+    assert.equal(state.humanGate, expected, JSON.stringify(opts));
+    await page.close();
+  }
+});
+
+test("provisioning on a gated page stops before touching it and reports the gate", async () => {
+  const page = await openFixture(notebookFixture({ gate: "captcha" }));
+  await send(page, provisionJob());
+  const r = JSON.parse((await waitPosted(page, "NOTEBOOK_PROVISIONED")).content);
+  assert.equal(r.ok, false);
+  assert.equal(r.step, "human-gate");
+  const state = JSON.parse((await waitPosted(page, "AUTH_STATE")).content);
+  assert.equal(state.humanGate, "captcha");
+  assert.equal(await page.evaluate(() => window.__nb.creates), 0);
+  await page.close();
+});
+
+test("a captcha appearing mid-run is reported by an assigned tab", async () => {
+  const page = await openFixture(notebookFixture());
+  await send(page, { type: "ASSIGN_ROLE", role: "worker-1" });
+  await page.evaluate(() => {
+    const f = document.createElement("iframe");
+    f.src = "about:blank#recaptcha";
+    f.setAttribute("src", "https://www.google.com/recaptcha/api2/bframe");
+    document.body.appendChild(f);
+  });
+  const state = await waitPosted(page, "AUTH_STATE", 1, 12000);
+  assert.equal(state.role, "worker-1");
+  assert.equal(JSON.parse(state.content).humanGate, "captcha");
   await page.close();
 });

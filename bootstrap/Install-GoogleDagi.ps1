@@ -15,7 +15,9 @@
        and registers its Native Messaging host under HKCU (no admin rights needed).
     6. Launches the cockpit for the chosen workspace.
     On failure: writes .factory/last_bootstrap_error.txt, copies a compact diagnostic to the clipboard,
-    and posts it to http://127.0.0.1:9420/outbox when that local listener is running.
+    and posts it to http://127.0.0.1:9420/outbox when that local listener is running. It also files
+    the failure as a GitHub issue, with secrets, e-mail addresses and home folders removed and
+    repeats folded into one issue (docs/ERROR_REPORTS.md; opt out in .factory\REPORTING.json).
     Run from anywhere else (a copy saved outside the clone, or pasted into a console) it first
     installs git if needed, clones or updates the repository in
     <drive>:\DarkFactoryBuild\src\GOOGLE-DAGI and hands over to that clone's installer.
@@ -704,6 +706,82 @@ function Publish-GitHubRelease {
     return $true
 }
 
+function Get-ErrorSpoolDir {
+    # Where a failure report waits until it is sent: the workspace's .factory, or (before the
+    # workspace is known) a per-user .factory that the next successful run sends.
+    param([string]$FactoryDir = '')
+    if ($FactoryDir) { return $FactoryDir }
+    return Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'GOOGLE-DAGI\.factory'
+}
+
+function Save-ErrorReport {
+    # Spools a raw report (dagi_core::error_report::RawReport). It stays on this PC as written;
+    # secrets, e-mail addresses and home folders are removed only when it is sent.
+    param(
+        [Parameter(Mandatory)][string]$FactoryDir,
+        [Parameter(Mandatory)][string]$Step,
+        [Parameter(Mandatory)][string]$Message,
+        [AllowEmptyString()][string]$Log = '',
+        [AllowEmptyString()][string]$Commit = '',
+        [System.Collections.IDictionary]$Versions = @{}
+    )
+    $Runtime = [System.Runtime.InteropServices.RuntimeInformation]
+    $At = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $Report = [ordered]@{
+        source   = 'launcher'
+        step     = $Step
+        error    = $Message
+        log      = $Log
+        versions = $Versions
+        os       = "$($Runtime::OSDescription) $($Runtime::OSArchitecture)"
+        commit   = $Commit
+        at       = $At
+    }
+    $Name = '{0:D12}-launcher-{1}.json' -f $At, [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $Path = Join-Path (Join-Path $FactoryDir 'error_reports') $Name
+    Write-Utf8LfText -Path $Path -Content ($Report | ConvertTo-Json -Depth 4)
+    return $Path
+}
+
+function Find-ErrorReporter {
+    # The program that sends spooled reports: a built dagi-report (it needs no GPUI, so it builds
+    # even when the cockpit does not), else the last good cockpit, else a fresh dagi-report build.
+    param([string]$TargetDir = '', [string]$BuildsDir = '', [string]$RepoRoot = '', [switch]$NoBuild)
+    $Exe = if ($IsWindows) { 'dagi-report.exe' } else { 'dagi-report' }
+    $Built = if ($TargetDir) { Join-Path (Join-Path $TargetDir 'release') $Exe } else { '' }
+    if ($Built -and (Test-Path -LiteralPath $Built)) { return @{ File = $Built; Prefix = @() } }
+    if ($BuildsDir -and (Test-Path -LiteralPath $BuildsDir)) {
+        $Current = Get-CurrentCockpitBuild -BuildsDir $BuildsDir
+        if ($Current) { return @{ File = $Current['exe']; Prefix = @('--report-errors') } }
+    }
+    if ($NoBuild -or -not $RepoRoot -or -not $Built -or -not (Get-Command 'cargo' -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        Write-Host '[report] Building the error reporter (dagi-report)...' -ForegroundColor Cyan
+        $null = Invoke-NativeChecked -FilePath 'cargo' -Arguments @('build', '--release', '--locked', '-p', 'dagi-api', '--bin', 'dagi-report') -WorkingDirectory $RepoRoot -Quiet
+    } catch {
+        Write-Warning "The error reporter did not build either: $(($_.Exception.Message -split "`n")[0])"
+        return $null
+    }
+    if (Test-Path -LiteralPath $Built) { return @{ File = $Built; Prefix = @() } }
+    return $null
+}
+
+function Send-ErrorReport {
+    # Files spooled reports as GitHub issues (docs/ERROR_REPORTS.md). Never throws: a report
+    # that cannot be sent stays in the spool for the next run.
+    param([Parameter(Mandatory)][string[]]$FactoryDirs, [hashtable]$Reporter)
+    if (-not $Reporter) {
+        Write-Host "[report] The error report waits in $($FactoryDirs -join ', ') and is sent on the next successful start." -ForegroundColor Yellow
+        return
+    }
+    try {
+        $Out = Invoke-NativeChecked -FilePath $Reporter['File'] -Arguments (@($Reporter['Prefix']) + $FactoryDirs) -WorkingDirectory ([IO.Path]::GetTempPath()) -Quiet
+        foreach ($Line in ($Out -split "`n")) { if ($Line.Trim()) { Write-Host "[report] $Line" -ForegroundColor Cyan } }
+    } catch {
+        Write-Warning "Error report not sent yet (it stays queued): $(($_.Exception.Message -split "`n")[0])"
+    }
+}
+
 function Publish-FailureReport {
     param(
         [Parameter(Mandatory)][System.Management.Automation.ErrorRecord]$ErrorRecord,
@@ -739,6 +817,26 @@ function Publish-FailureReport {
         Invoke-RestMethod -Uri 'http://127.0.0.1:9420/outbox' -Method Post -ContentType 'application/json' -Body $Body -TimeoutSec 2 | Out-Null
     } catch {
         Write-Verbose "Outbox listener not reachable: $($_.Exception.Message)"
+    }
+    # Automatic GitHub issue (docs/ERROR_REPORTS.md): spool the raw report, then send it.
+    try {
+        $Spool = Get-ErrorSpoolDir -FactoryDir $FactoryDir
+        $Source = "$(Get-Variable -Name RepoRoot -Scope Script -ValueOnly -ErrorAction SilentlyContinue)"
+        $Versions = [ordered]@{ pwsh = "$($PSVersionTable.PSVersion)" }
+        if ($Source -and (Test-Path -LiteralPath (Join-Path $Source 'Cargo.toml'))) {
+            $Versions['google-dagi'] = Get-WorkspaceVersion -CargoToml (Join-Path $Source 'Cargo.toml')
+        }
+        $Commit = if ($Source) { Get-HeadCommit -RepoRoot $Source } else { '' }
+        $Details = ($Lines | Select-Object -Skip 3) -join "`n"
+        $Message = $ErrorRecord.Exception.Message
+        if ($Message.Length -gt 4000) { $Message = $Message.Substring(0, 4000) }
+        $null = Save-ErrorReport -FactoryDir $Spool -Step $script:Step -Message $Message -Log $Details -Commit $Commit -Versions $Versions
+        $BuildRoot = "$(Get-Variable -Name Root -Scope Script -ValueOnly -ErrorAction SilentlyContinue)"
+        $Builds = if ($BuildRoot) { Join-Path $BuildRoot 'builds' } else { '' }
+        $Reporter = Find-ErrorReporter -TargetDir "$env:CARGO_TARGET_DIR" -BuildsDir $Builds -RepoRoot $Source
+        Send-ErrorReport -FactoryDirs @($Spool) -Reporter $Reporter
+    } catch {
+        Write-Warning "Could not queue the error report: $($_.Exception.Message)"
     }
     return $Report
 }
@@ -923,6 +1021,13 @@ try {
         Write-Host "[5/5] Launching cockpit (build $($Current['id']))..." -ForegroundColor Cyan
         $CockpitArgs = Get-CockpitArgumentList -Workspace $Workspace -GitMode $GitMode -WorkerTabs $WorkerTabs -BridgePort $BridgePort -ChromeUserDataDir $ChromeUserDataDir
         Start-Process -FilePath $CockpitExe -ArgumentList $CockpitArgs -WorkingDirectory $Workspace
+    }
+
+    # Reports from failures before the workspace was known wait in the per-user spool.
+    $PendingSpool = Get-ErrorSpoolDir
+    if (Test-Path -Path (Join-Path (Join-Path $PendingSpool 'error_reports') '*.json')) {
+        $script:Step = 'send queued error reports'
+        Send-ErrorReport -FactoryDirs @($PendingSpool) -Reporter @{ File = $CockpitExe; Prefix = @('--report-errors') }
     }
 
     # 7. Optional automation: nightly update, shortcuts, local release

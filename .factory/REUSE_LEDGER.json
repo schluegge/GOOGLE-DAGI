@@ -298,6 +298,27 @@
       "used_as": "reference only, not a dependency",
       "fact": "--autoConnect reads <user-data-dir>/DevToolsActivePort (line 1 port, line 2 /devtools/browser/<id>) and connects to ws://127.0.0.1:<port><path>; Chrome 144+ writes the file once chrome://inspect/#remote-debugging is enabled and asks the user to allow each client",
       "verified": "npm tarball out/Default/gen/src/BrowserManager.js around L440-470, read 2026-12-20"
+    },
+    "github-issues-rest": {
+      "version": "REST API 2026-03-10",
+      "license": "n/a (service)",
+      "used_as": "E12 error reports: create issue, comment, search by marker; triage labels and duplicate close",
+      "fact": "POST /repos/{o}/{r}/issues silently drops labels when the caller has no push access (so the triage workflow labels outside reports); PATCH issue accepts state_reason completed|not_planned|duplicate|reopened; search q supports in:body with a quoted phrase",
+      "verified": "docs.github.com/en/enterprise-cloud@latest/rest/issues/issues, read 2026-12-20"
+    },
+    "github-models": {
+      "version": "retired 2026-07-30",
+      "license": "n/a (service)",
+      "used_as": "rejected: a free model inside Actions for the fixer loop",
+      "fact": "GitHub Models was fully retired on 2026-07-30, so a zero-cost fixer cannot run a model in Actions; the fixer is the cockpit on free AI Mode tabs (E6 intake) and Actions only triages deterministically",
+      "verified": "docs.github.com/en/github-models/use-github-models/prototyping-with-ai-models, read 2026-12-20"
+    },
+    "github-actions-public-repos": {
+      "version": "2026 pricing",
+      "license": "n/a (service)",
+      "used_as": "report-triage.yml runs on the free standard runner",
+      "fact": "Standard GitHub-hosted runners stay free for public repositories after the 2026 pricing changes",
+      "verified": "resources.github.com/actions/2026-pricing-changes-for-github-actions, search 2026-12-20"
     }
   }
 }

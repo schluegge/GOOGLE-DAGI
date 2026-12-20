@@ -28,6 +28,32 @@ pub fn resolve_token(cfg: &Intake) -> Result<Option<String>, String> {
     }
 }
 
+/// An HTTP client that never follows redirects (a redirect must never carry the token to
+/// another host), skips the proxy for loopback test servers, and a runtime to drive it.
+pub(crate) fn client(api_base: &str) -> Result<(reqwest::Client, tokio::runtime::Runtime), String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("dagi-cockpit/", env!("CARGO_PKG_VERSION")));
+    if crate::is_loopback(Some(api_base)) {
+        builder = builder.no_proxy();
+    }
+    let http = builder.build().map_err(|e| format!("HTTP client: {e}"))?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("async runtime: {e}"))?;
+    Ok((http, rt))
+}
+
+/// GitHub's `message` from an error body, or the start of the body.
+pub(crate) fn error_message(text: &str) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| text.chars().take(200).collect())
+}
+
 /// Fetches every page of open `agent-ready` issues (pull requests included, as GitHub returns
 /// them; `issue_items` drops those). An empty list when no repository is configured.
 pub fn fetch_ready_issues(cfg: &Intake) -> Result<Vec<Value>, String> {
@@ -36,19 +62,7 @@ pub fn fetch_ready_issues(cfg: &Intake) -> Result<Vec<Value>, String> {
         return Ok(Vec::new());
     }
     let token = resolve_token(cfg)?;
-    // No redirects: a redirect must never carry the token to another host.
-    let mut builder = reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("dagi-cockpit/", env!("CARGO_PKG_VERSION")));
-    if crate::is_loopback(Some(&cfg.api_base)) {
-        builder = builder.no_proxy();
-    }
-    let http = builder.build().map_err(|e| format!("HTTP client: {e}"))?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("async runtime: {e}"))?;
+    let (http, rt) = client(&cfg.api_base)?;
     rt.block_on(async {
         let mut all = Vec::new();
         for page in 1..=MAX_PAGES {
@@ -66,11 +80,10 @@ pub fn fetch_ready_issues(cfg: &Intake) -> Result<Vec<Value>, String> {
             let status = resp.status().as_u16();
             let text = resp.text().await.map_err(|e| format!("GitHub: {e}"))?;
             if status != 200 {
-                let msg = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v["message"].as_str().map(str::to_string))
-                    .unwrap_or_else(|| text.chars().take(200).collect());
-                return Err(format!("GitHub answered {status}: {msg}"));
+                return Err(format!(
+                    "GitHub answered {status}: {}",
+                    error_message(&text)
+                ));
             }
             let entries = match serde_json::from_str::<Value>(&text) {
                 Ok(Value::Array(a)) => a,

@@ -175,6 +175,25 @@
         "Ollama / llama.cpp OpenAI-compatible endpoints"
       ],
       "acceptance": []
+    },
+    {
+      "id": "E12-error-reports",
+      "status": "in_progress",
+      "depends_on": [
+        "E6-work-intake"
+      ],
+      "summary": "Failures in the launcher and cockpit file themselves as redacted, deduplicated GitHub issues; a free Actions workflow triages them and the cockpit's Pull next work fixes them on AI Mode tabs.",
+      "reuse": [
+        "dagi-api github client (reqwest)",
+        "E6 intake (agent-ready issues)",
+        "gh auth token",
+        "tools/ci/file-issue.sh dedup idea"
+      ],
+      "acceptance": [
+        "A launcher or cockpit failure becomes one issue with log tail, versions, OS, commit and fingerprint, with no secret, e-mail or home path",
+        "A repeat within a day is held; after a day it becomes a comment; a repeat after close opens a new issue",
+        "Outside reports get needs-triage, maintainer reports agent-ready; same-fingerprint copies are closed as duplicates"
+      ]
     }
   ],
   "endgame": [

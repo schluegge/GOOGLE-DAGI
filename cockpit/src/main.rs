@@ -1,6 +1,7 @@
 mod api_route;
 mod cdp_bridge;
 mod intake_route;
+mod report_route;
 
 use dagi_core::{cdp, compute::ComputeConfig, hub_auth, swarm_ext};
 use gpui_kit::component::{
@@ -3162,6 +3163,10 @@ impl Render for CockpitView {
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let is_mcp = raw_args.iter().any(|a| a == "--mcp");
+    if raw_args.first().is_some_and(|a| a == "--report-errors") {
+        report_route::run_cli(&raw_args[1..]);
+        return;
+    }
     let is_native_host = raw_args.iter().any(|a| a == "--native-host")
         || raw_args
             .iter()
@@ -3236,9 +3241,21 @@ fn main() {
 
     let hub_token = hub_auth::issue_token(&ws);
 
+    // A panic from the previous run becomes an error report; then every spooled report (the
+    // launcher's too) is sent in the background, so a slow network never delays the window.
+    let _ = report_route::spool_previous_panic(&factory_dir, report_route::now_secs());
+    let report_dir = factory_dir.clone();
+    std::thread::spawn(move || {
+        for line in report_route::send_spooled(&report_dir) {
+            info!("{line}");
+        }
+    });
     let panic_dir = factory_dir.clone();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = fs::write(panic_dir.join("cockpit_panic.txt"), format!("{}", info));
+        let _ = fs::write(
+            panic_dir.join(report_route::PANIC_FILE),
+            report_route::panic_text(info),
+        );
     }));
 
     let journal =

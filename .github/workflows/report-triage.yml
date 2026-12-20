@@ -1,0 +1,37 @@
+name: report-triage
+
+# Free fixer loop, step 1 (docs/ERROR_REPORTS.md): labels and deduplicates the issues that the
+# launcher and cockpit file automatically. Deterministic, no model, no secrets beyond the
+# workflow's own GITHUB_TOKEN, so it runs free on a public repository.
+#
+# The issue body is untrusted input: it is read from the event file by the script, never
+# interpolated into a shell command here.
+on:
+  issues:
+    types: [opened, edited, reopened]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: report-triage-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    if: contains(github.event.issue.body, 'dagi-auto-report fingerprint=')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/ci
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Triage the report
+        run: node tools/ci/triage-report.mjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

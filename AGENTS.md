@@ -15,8 +15,8 @@ gates, the holdout scenarios and the reviewer verdict.
 
 | Path | What lives there |
 |---|---|
-| `crates/dagi-core/` | Deterministic core: wire framing, attachment store, context/heal packs, notebooks, selector registry, lessons, recon, lifecycle, provisioning, compute config, CDP attach pieces (`cdp.rs`), telemetry. No UI, no I/O beyond `.factory/`. |
-| `crates/dagi-api/` | E5 transport: Anthropic Messages (official `anthropic` SDK) and OpenAI-compatible endpoints behind one blocking port; `mock` feature for tests. |
+| `crates/dagi-core/` | Deterministic core: wire framing, attachment store, context/heal packs, notebooks, selector registry, lessons, recon, lifecycle, provisioning, compute config, CDP attach pieces (`cdp.rs`), error-report redaction and dedup (`error_report.rs`), telemetry. No UI, no I/O beyond `.factory/`. |
+| `crates/dagi-api/` | E5 transport: Anthropic Messages (official `anthropic` SDK) and OpenAI-compatible endpoints behind one blocking port; GitHub issue intake and the error reporter (`report.rs`, `dagi-report` binary); `mock` feature for tests. |
 | `crates/dagi-mcp/` | E8 MCP server (`rmcp`, stdio): read tools over the journal and `.factory/`, write tools limited to findings, sealed tests and instruction proposals. `dagi-cockpit --mcp` runs it. |
 | `cockpit/` | GPUI desktop app (`dagi-cockpit`): scheduler, SQLite journal, CDP attach bridge (`cdp_bridge.rs`), IPC hub on `127.0.0.1`, native-messaging proxy. |
 | `extension/` | `content.js` (DOM automation, used by both bridges), `cdp_shim.js` (its `chrome.runtime` under the attach bridge, embedded in the cockpit), and the fallback MV3 `background.js`. |

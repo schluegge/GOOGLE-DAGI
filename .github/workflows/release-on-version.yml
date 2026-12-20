@@ -7,7 +7,8 @@ name: release-on-version
 on:
   push:
     branches: [main]
-    paths: [Cargo.toml]
+    # Release inputs: a fix to the installer also retries a version whose release failed.
+    paths: [Cargo.toml, dist-workspace.toml, 'cockpit/wix/**', .github/build-setup.yml, .github/workflows/release.yml]
   workflow_dispatch:
 
 permissions:

@@ -9,6 +9,8 @@
   - Start menu and desktop shortcuts that open the cockpit on a workspace folder in
     %LOCALAPPDATA%\GOOGLE-DAGI\workspace (the cockpit creates it on first start).
   - The fallback Chrome extension files are installed next to the cockpit.
+  Shortcuts target [Bin]dagi-cockpit.exe, not [#exe0]: the desktop shortcut is in another feature
+  than the exe, and a file reference across features is ICE69, which light treats as an error.
   Per-user components keep an HKCU value as their key path (ICE38) and remove their folders on
   uninstall (ICE64). UpgradeCode must never change: it is how a newer MSI replaces an older one.
 
@@ -90,7 +92,7 @@
                 <Shortcut Id='StartMenuCockpit'
                     Name='GOOGLE-DAGI Cockpit'
                     Description='Open the GOOGLE-DAGI cockpit'
-                    Target='[#exe0]'
+                    Target='[Bin]dagi-cockpit.exe'
                     Arguments='"[WORKSPACEFOLDER]"'
                     WorkingDirectory='WORKSPACEFOLDER'/>
                 <CreateFolder Directory='WORKSPACEFOLDER'/>
@@ -107,7 +109,7 @@
                 <Shortcut Id='DesktopCockpit'
                     Name='GOOGLE-DAGI Cockpit'
                     Description='Open the GOOGLE-DAGI cockpit'
-                    Target='[#exe0]'
+                    Target='[Bin]dagi-cockpit.exe'
                     Arguments='"[WORKSPACEFOLDER]"'
                     WorkingDirectory='WORKSPACEFOLDER'/>
                 <RegistryValue Root='HKCU' Key='Software\GOOGLE-DAGI\Cockpit' Name='DesktopShortcut' Type='integer' Value='1' KeyPath='yes'/>

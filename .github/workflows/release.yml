@@ -143,6 +143,18 @@ jobs:
             exit 1
           }
         shell: "pwsh"
+      - name: "MSI definition compiles and passes ICE validation (stand-in exe, seconds)"
+        run: |
+          # Fails before the 15-minute cargo build, and prints light's ICE messages, which dist hides.
+          $Bin = if ($env:WIX) { Join-Path $env:WIX 'bin' } else { Split-Path -Parent (Get-Command 'candle.exe').Source }
+          $Tmp = Join-Path $env:RUNNER_TEMP 'wix-check'
+          New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
+          Copy-Item -LiteralPath "$env:SystemRoot\System32\whoami.exe" -Destination (Join-Path $Tmp 'dagi-cockpit.exe')
+          & (Join-Path $Bin 'candle.exe') -nologo -arch x64 -ext WixUIExtension "-dVersion=0.0.1" "-dCargoTargetBinDir=$Tmp" -out (Join-Path $Tmp 'main.wixobj') cockpit/wix/main.wxs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $Bin 'light.exe') -nologo -ext WixUIExtension -out (Join-Path $Tmp 'check.msi') (Join-Path $Tmp 'main.wixobj')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        shell: "pwsh"
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ join(matrix.targets, '-') }}

@@ -25,7 +25,7 @@ The tabs only think.
 - **Lessons:** an error that was healed once becomes a rule for the next run.
 - **An authenticated loopback hub** (per-session token): web pages cannot inject into the build loop.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md) and, for where this is heading (zero-touch operation), [docs/ENDGAME.md](docs/ENDGAME.md).
 
 ## Quick start (Windows 10/11, PowerShell 7, Chrome)
 

@@ -42,6 +42,47 @@
       "status": "planned",
       "summary": "A/B role instruction versions against first-try pass rate and heal counts from TELEMETRY.jsonl.",
       "acceptance": []
+    },
+    {
+      "id": "E1-auto-prime",
+      "status": "planned",
+      "summary": "System state machine (BrowserUp..Running, HumanGate); auto-prime when bridge, auth and provisioning are ready; health loop re-primes lost roles.",
+      "acceptance": []
+    },
+    {
+      "id": "E2-notebook-provisioning",
+      "status": "planned",
+      "summary": "Pure provisioning planner in dagi-core (desired vs observed -> actions); PROVISION_NOTEBOOK / NOTEBOOK_PROVISIONED; content.js creates notebooks, sets instructions, syncs sources, reads back before mark_synced.",
+      "acceptance": [
+        "notebooks.feature"
+      ]
+    },
+    {
+      "id": "E3-browser-supervisor",
+      "status": "planned",
+      "summary": "Cockpit-owned browser profile: Chrome for Testing with --load-extension (branded Chrome + one-time Load unpacked as fallback); auth probe; native host registered for all Chrome flavours.",
+      "acceptance": []
+    },
+    {
+      "id": "E4-selector-self-heal",
+      "status": "planned",
+      "summary": "SELECTOR_MISS -> recon -> proposed entry -> Playwright replay validation on the saved DOM -> versioned apply + upstream selector-drift issue.",
+      "acceptance": [
+        "recon.feature"
+      ]
+    },
+    {
+      "id": "E5-api-adapter",
+      "status": "planned",
+      "summary": "OpenAI-compatible / Anthropic Messages compute adapter behind the kind-aware scheduler; same packs, gates and lessons as the browser adapter.",
+      "acceptance": []
+    },
+    {
+      "id": "E6-work-intake",
+      "status": "planned",
+      "summary": "Intents from ROADMAP.json and agent-ready issues instead of typed input.",
+      "acceptance": []
     }
-  ]
+  ],
+  "endgame": "docs/ENDGAME.md"
 }

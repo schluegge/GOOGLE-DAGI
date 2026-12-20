@@ -5,8 +5,8 @@
     First-run entry point on Windows: gets the GOOGLE-DAGI source, then runs the installer.
 .DESCRIPTION
     1. Installs Git for Windows through winget when git is missing.
-    2. Clones the repository (the private repo opens a GitHub sign-in in your browser once) or,
-       when the clone already exists, fast-forwards it.
+    2. Clones the public repository (no GitHub sign-in needed) or, when the clone already exists,
+       fast-forwards it.
     3. Runs bootstrap\Install-GoogleDagi.ps1 from that clone with the same options.
     The clone lives in <drive>:\DarkFactoryBuild\src\GOOGLE-DAGI. It must not be
     <drive>:\DarkFactoryBuild\google-dagi: Windows paths ignore case, and that folder is the
@@ -118,7 +118,6 @@ try {
         $Parent = Split-Path -Path $SourceDir -Parent
         if (-not (Test-Path -LiteralPath $Parent)) { New-Item -ItemType Directory -Path $Parent -Force | Out-Null }
         Write-Host "[source] Cloning $RepoUrl into $SourceDir" -ForegroundColor Cyan
-        Write-Host '         A private repository opens a GitHub sign-in window the first time.' -ForegroundColor Cyan
         Invoke-Git -Arguments @('clone', $RepoUrl, $SourceDir)
     }
 

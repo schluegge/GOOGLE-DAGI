@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use soft_canonicalize::anchored_canonicalize;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt, fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -33,12 +33,15 @@ use std::{
     process::Command,
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use swarm_ext::{
     lessons::{self as df_lessons, LessonBook},
-    notebooks::NotebookManifest,
-    packs, recon,
+    lifecycle::{self, Action, Auth, Phase, Snapshot, Track},
+    notebooks::{NotebookEntry, NotebookManifest},
+    packs,
+    provision::{self, NotebookPlan, ProvisionReport},
+    recon::{self, AiModeCapabilities},
     roles::{self, NodeKind},
     selectors,
     store::{self as df_store, AttachmentStore},
@@ -476,6 +479,75 @@ impl DurableSqliteJournal {
     }
 }
 
+/// Tab role of the extension's utility tab (auth probes, recon, notebook provisioning).
+const UTILITY_ROLE: &str = "provisioner";
+
+/// A notebook provisioning run in flight: what was planned and sent, for the read-back check.
+struct ProvisionJob {
+    msg_id: String,
+    slug: String,
+    track: Track,
+    /// The manifest entry as it was when the run started; only these hashes are marked synced.
+    entry: NotebookEntry,
+    plan: NotebookPlan,
+    instructions: String,
+}
+
+/// E1 lifecycle state the cockpit keeps between `lifecycle::decide` calls.
+struct LifeState {
+    epoch: Instant,
+    phase: Phase,
+    auth: Auth,
+    human_gate: String,
+    auth_probe: Option<Track>,
+    recon: Option<Track>,
+    /// A `RECON_DUMP` arrived in this session (capabilities are re-read every boot).
+    recon_done: bool,
+    capabilities: Option<AiModeCapabilities>,
+    provision: Option<ProvisionJob>,
+    sync_failures: BTreeMap<String, u32>,
+    /// Notebooks whose synced state was reset once because a tab could not select them.
+    resynced: BTreeSet<String>,
+    prime: BTreeMap<String, Track>,
+    /// Increments on every authenticated hub connection; a closing connection only marks the
+    /// bridge down if no newer one has replaced it.
+    bridge_generation: u64,
+}
+
+impl LifeState {
+    fn new(capabilities: Option<AiModeCapabilities>) -> Self {
+        Self {
+            epoch: Instant::now(),
+            phase: Phase::Offline,
+            auth: Auth::Unknown,
+            human_gate: String::new(),
+            auth_probe: None,
+            recon: None,
+            recon_done: false,
+            capabilities,
+            provision: None,
+            sync_failures: BTreeMap::new(),
+            resynced: BTreeSet::new(),
+            prime: BTreeMap::new(),
+            bridge_generation: 0,
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// A new extension session: everything it was asked before is void.
+    fn reset_requests(&mut self) {
+        self.auth = Auth::Unknown;
+        self.human_gate.clear();
+        self.auth_probe = None;
+        self.recon = None;
+        self.provision = None;
+        self.prime.clear();
+    }
+}
+
 struct SharedBus {
     workspace: PathBuf,
     worker_tab_count: usize,
@@ -493,7 +565,7 @@ struct SharedBus {
     notebooks: NotebookManifest,
     selector_registry: serde_json::Value,
     lessons: LessonBook,
-    recon_requested: bool,
+    life: LifeState,
     dag_intent: String,
     dag_graph: StableDiGraph<DagNode, &'static str>,
     node_lookup: HashMap<String, NodeIndex>,
@@ -634,6 +706,323 @@ impl SharedBus {
         out
     }
 
+    fn snapshot(&self, now_ms: u64) -> Snapshot {
+        let life = &self.life;
+        let pool: Vec<(String, bool)> = self
+            .workers
+            .iter()
+            .map(|(k, w)| (k.clone(), w.primed))
+            .collect();
+        let needs_sync = provision::needed_slugs(pool.iter().map(|(r, _)| r.as_str()))
+            .into_iter()
+            .filter(|slug| {
+                life.sync_failures.get(slug).copied().unwrap_or(0)
+                    < lifecycle::MAX_PROVISION_FAILURES
+                    && self
+                        .notebooks
+                        .roles
+                        .get(slug)
+                        .is_some_and(|e| !e.drift().is_empty())
+            })
+            .collect();
+        Snapshot {
+            now_ms,
+            bridge: self.bridge_connected,
+            auth: life.auth,
+            human_gate: life.human_gate.clone(),
+            auth_probe: life.auth_probe,
+            capabilities_known: life.recon_done,
+            recon: life.recon,
+            notebooks_supported: life
+                .capabilities
+                .as_ref()
+                .is_some_and(|c| c.notebook_picker_present),
+            needs_sync,
+            provision: life.provision.as_ref().map(|j| (j.slug.clone(), j.track)),
+            pool,
+            prime: life.prime.clone(),
+        }
+    }
+
+    fn reconcile(&mut self) {
+        let now = self.life.now_ms();
+        self.reconcile_at(now);
+    }
+
+    /// One lifecycle step: observe, decide, act. Called on every bridge event and by the
+    /// cockpit's 2 s ticker, so timeouts and retries need no other timer.
+    fn reconcile_at(&mut self, now_ms: u64) {
+        let (phase, actions) = lifecycle::decide(&self.snapshot(now_ms));
+        for action in actions {
+            match action {
+                Action::ProbeAuth => {
+                    self.life.auth_probe =
+                        Some(Track::start(self.life.auth_probe.as_ref(), now_ms));
+                    self.outbound_frames
+                        .push_back(serde_json::json!({ "type": "AUTH_PROBE" }));
+                }
+                Action::RequestRecon => {
+                    let track = Track::start(self.life.recon.as_ref(), now_ms);
+                    if track.attempts > 1 {
+                        self.log("WARN", "DOM recon got no answer; asking again");
+                    }
+                    self.life.recon = Some(track);
+                    self.outbound_frames.push_back(
+                        serde_json::json!({ "type": "RECON_REQUEST", "role": UTILITY_ROLE }),
+                    );
+                }
+                Action::Provision(slug) => self.start_provisioning(&slug, now_ms),
+                Action::Prime(roles) => {
+                    for r in &roles {
+                        let track = Track::start(self.life.prime.get(r), now_ms);
+                        self.life.prime.insert(r.clone(), track);
+                    }
+                    self.log("INFO", format!("Priming tab(s): {}", roles.join(", ")));
+                    self.outbound_frames.push_back(serde_json::json!({
+                        "type": "PRIME_ROLES",
+                        "roles": roles,
+                        "useCanvas": true
+                    }));
+                }
+            }
+        }
+        if phase != self.life.phase {
+            self.life.phase = phase;
+            self.on_phase_change(phase);
+        }
+    }
+
+    fn on_phase_change(&mut self, phase: Phase) {
+        let primed = self.workers.values().filter(|w| w.primed).count();
+        let total = self.workers.len();
+        let (level, text) = match phase {
+            Phase::Offline => ("WARN", "Waiting for the Chrome extension to connect".to_string()),
+            Phase::HumanGate => (
+                "WARN",
+                format!(
+                    "Paused: Google shows a check that needs a person ({}). Solve it in Chrome; the swarm resumes by itself.",
+                    self.life.human_gate
+                ),
+            ),
+            Phase::AuthRequired => (
+                "WARN",
+                "Paused: Chrome is signed out of Google. Sign in once; the swarm resumes by itself."
+                    .to_string(),
+            ),
+            Phase::Calibrating => ("INFO", "Checking sign-in and reading the AI Mode page".into()),
+            Phase::Provisioning => ("INFO", "Creating and syncing AI Mode notebooks".into()),
+            Phase::Priming => ("INFO", format!("Priming tabs ({primed}/{total} ready)")),
+            Phase::Degraded => (
+                "WARN",
+                format!("Running degraded: {primed}/{total} tabs primed, retrying the rest"),
+            ),
+            Phase::Ready => ("OK", format!("All {total} tabs primed and ready")),
+        };
+        self.status = format!("[{}] {}", phase.as_str(), text);
+        self.log(level, format!("Lifecycle -> {}: {}", phase.as_str(), text));
+        if phase == Phase::Ready {
+            self.pending_toast = Some(text);
+        }
+    }
+
+    /// Queues the source files (ATTACH_* frames) and the PROVISION_NOTEBOOK job for one notebook.
+    fn start_provisioning(&mut self, slug: &str, now_ms: u64) {
+        let prev = self.life.provision.take();
+        if let Some(p) = prev.as_ref().filter(|p| p.slug == slug && p.track.open) {
+            self.log(
+                "WARN",
+                format!(
+                    "Notebook `{}` provisioning timed out",
+                    p.entry.notebook_name
+                ),
+            );
+            if self.note_sync_failure(slug) {
+                return;
+            }
+        }
+        let Some(entry) = self.notebooks.roles.get(slug).cloned() else {
+            return;
+        };
+        let plan = provision::plan(slug, &entry);
+        let dir = self.workspace.join(".factory").join("notebooks").join(slug);
+        let prepared = fs::read_to_string(dir.join("INSTRUCTIONS.md"))
+            .map_err(|e| format!("INSTRUCTIONS.md: {e}"))
+            .and_then(|instructions| {
+                // Notebook sources skip the prompt file-input accept list: the notebook's own
+                // "Add sources" input decides what it takes.
+                let store = AttachmentStore::open(&self.workspace)?;
+                let mut blobs = Vec::new();
+                for name in &plan.add {
+                    let bytes = fs::read(dir.join("sources").join(name))
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    blobs.push(store.put_bytes(name, df_store::mime_for(name), bytes)?);
+                }
+                Ok((instructions, blobs))
+            });
+        let (instructions, blobs) = match prepared {
+            Ok(v) => v,
+            Err(e) => {
+                self.log(
+                    "ERR",
+                    format!("Notebook `{}` cannot be provisioned: {}", slug, e),
+                );
+                self.note_sync_failure(slug);
+                return;
+            }
+        };
+        let track = Track::start(prev.as_ref().map(|p| &p.track), now_ms);
+        let msg_id = format!("prov-{}-{}-{}", slug, clock::now_millis(), track.attempts);
+        self.outbound_frames
+            .extend(wire::build_dispatch_frames(&msg_id, "", false, &blobs));
+        self.outbound_frames
+            .push_back(provision::request_frame(&msg_id, &plan, &instructions));
+        self.log(
+            "INFO",
+            format!(
+                "Provisioning notebook `{}` (instructions: {}, upload: {:?}, remove: {:?})",
+                plan.notebook_name,
+                if plan.set_instructions {
+                    "update"
+                } else {
+                    "keep"
+                },
+                plan.add,
+                plan.remove
+            ),
+        );
+        self.life.provision = Some(ProvisionJob {
+            msg_id,
+            slug: slug.to_string(),
+            track,
+            entry,
+            plan,
+            instructions,
+        });
+    }
+
+    /// Counts a failed sync; returns true once the notebook is given up for this session.
+    fn note_sync_failure(&mut self, slug: &str) -> bool {
+        let n = {
+            let f = self.life.sync_failures.entry(slug.to_string()).or_insert(0);
+            *f += 1;
+            *f
+        };
+        let gave_up = n >= lifecycle::MAX_PROVISION_FAILURES;
+        if gave_up {
+            self.log(
+                "WARN",
+                format!(
+                    "Notebook `{}` failed to sync {} times; its tabs prime without it (instructions still go inline)",
+                    slug, n
+                ),
+            );
+        }
+        gave_up
+    }
+
+    fn on_notebook_provisioned(&mut self, msg_id: &str, content: &str) {
+        let Some(job) = self.life.provision.take_if(|j| j.msg_id == msg_id) else {
+            self.log(
+                "WARN",
+                format!("Ignored a provisioning report for unknown job {}", msg_id),
+            );
+            return;
+        };
+        let report: ProvisionReport =
+            serde_json::from_str(content).unwrap_or_else(|e| ProvisionReport {
+                step: "report".into(),
+                error: format!("unreadable report: {e}"),
+                ..Default::default()
+            });
+        match provision::verify(&job.entry, &job.plan, &job.instructions, &report) {
+            Ok(()) => {
+                let when = clock::now_rfc3339();
+                if let Some(e) = self.notebooks.roles.get_mut(&job.slug) {
+                    e.synced_instructions_sha256 = job.entry.instructions_sha256.clone();
+                    e.synced_sources = job.entry.sources.clone();
+                    e.last_synced = when;
+                }
+                self.life.sync_failures.remove(&job.slug);
+                let ws = self.workspace.clone();
+                if let Err(e) = self.notebooks.save(&ws) {
+                    self.log("ERR", format!("NOTEBOOKS.json save failed: {}", e));
+                }
+                self.outbound_frames
+                    .push_back(self.notebooks.notebook_map_frame());
+                self.log(
+                    "OK",
+                    format!(
+                        "Notebook `{}` {} and verified ({} sources)",
+                        job.plan.notebook_name,
+                        if report.created { "created" } else { "synced" },
+                        report.sources.len()
+                    ),
+                );
+            }
+            Err(e) => {
+                self.log(
+                    "WARN",
+                    format!("Notebook `{}` not synced: {}", job.plan.notebook_name, e),
+                );
+                self.note_sync_failure(&job.slug);
+            }
+        }
+    }
+
+    /// A tab could not select its notebook although it is recorded as synced (deleted or renamed
+    /// in AI Mode): forget the synced state once so the next reconcile provisions it again.
+    fn on_notebook_missing(&mut self, tab_role: &str) {
+        let supported = self
+            .life
+            .capabilities
+            .as_ref()
+            .is_some_and(|c| c.notebook_picker_present);
+        let slug = roles::NotebookRole::for_tab_role(tab_role)
+            .slug()
+            .to_string();
+        if !supported || self.life.resynced.contains(&slug) {
+            return;
+        }
+        let Some(e) = self.notebooks.roles.get_mut(&slug) else {
+            return;
+        };
+        if !e.drift().is_empty() {
+            return;
+        }
+        e.synced_instructions_sha256.clear();
+        e.synced_sources.clear();
+        let name = e.notebook_name.clone();
+        self.life.resynced.insert(slug);
+        self.log(
+            "WARN",
+            format!(
+                "Notebook `{}` is missing in AI Mode; provisioning it again",
+                name
+            ),
+        );
+    }
+
+    /// The tab of `role` is gone or broken: requeue its node and let reconcile re-prime it alone.
+    fn release_tab(&mut self, role: &str) {
+        let node = self.workers.get_mut(role).and_then(|w| {
+            w.primed = false;
+            w.canvas_armed = false;
+            w.busy_node.take()
+        });
+        if let Some(nid) = node {
+            if let Some(&idx) = self.node_lookup.get(&nid) {
+                if let Some(n) = self.dag_graph.node_weight_mut(idx) {
+                    if n.state == DagNodeState::Running {
+                        n.state = DagNodeState::Pending;
+                        n.assigned_worker = None;
+                    }
+                }
+            }
+        }
+        self.life.prime.remove(role);
+    }
+
+    /// Manual override (Ctrl+P): re-primes every role tab at once.
     fn enqueue_prime_swarm(&mut self) {
         let wc = self.worker_tab_count;
         self.outbound_queue.push_back(OutboundBridgeMsg {
@@ -804,10 +1193,15 @@ impl SharedBus {
     }
 
     fn schedule_ready_dag_nodes(&mut self) {
+        if matches!(self.life.phase, Phase::HumanGate | Phase::AuthRequired) {
+            return;
+        }
         let mut idle_workers: Vec<String> = self
             .workers
             .values()
-            .filter(|w| w.role != "architect" && w.busy_node.is_none())
+            // Only primed tabs take work: the lifecycle primes the rest, and a node sent to an
+            // unprimed tab would race that prime.
+            .filter(|w| w.role != "architect" && w.primed && w.busy_node.is_none())
             .map(|w| w.worker_id.clone())
             .collect();
 
@@ -1265,12 +1659,65 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
         "BRIDGE_HANDSHAKE" => {
             let mut b = bus.lock().unwrap();
             b.bridge_connected = true;
-            b.status = "Chrome Native Extension Connected — Ready to Prime Tabs".into();
+            b.status = "Chrome Native Extension Connected — starting up".into();
+            // The extension reports the roles it still holds primed tabs for; after a service
+            // worker restart that list is empty and every tab is re-primed.
+            for (role, w) in b.workers.iter_mut() {
+                if !msg.roles.contains(role) {
+                    w.primed = false;
+                    w.canvas_armed = false;
+                }
+            }
+            b.life.reset_requests();
             b.push_handshake_frames();
             b.log(
                 "OK",
                 "Chrome Native Messaging Extension handshake established",
             );
+            b.reconcile();
+        }
+        "AUTH_STATE" => {
+            let mut b = bus.lock().unwrap();
+            let state: serde_json::Value =
+                serde_json::from_str(&msg.content).unwrap_or(serde_json::Value::Null);
+            let auth = Auth::from_report(state.get("signedIn").and_then(|v| v.as_bool()));
+            let gate = state
+                .get("humanGate")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(t) = b.life.auth_probe.as_mut() {
+                t.answered();
+            }
+            if auth != b.life.auth {
+                let text = match auth {
+                    Auth::SignedIn => "Chrome is signed in to Google",
+                    Auth::SignedOut => "Chrome is signed out of Google",
+                    _ => "Sign-in state could not be read (selectors unverified); continuing",
+                };
+                b.log(
+                    if auth == Auth::SignedOut {
+                        "WARN"
+                    } else {
+                        "INFO"
+                    },
+                    text,
+                );
+            }
+            if gate != b.life.human_gate && !gate.is_empty() {
+                b.log(
+                    "WARN",
+                    format!("Tab [{}] reports a human check: {}", msg.role, gate),
+                );
+            }
+            b.life.auth = auth;
+            b.life.human_gate = gate;
+            b.reconcile();
+        }
+        "NOTEBOOK_PROVISIONED" => {
+            let mut b = bus.lock().unwrap();
+            b.on_notebook_provisioned(&msg.msg_id, &msg.content);
+            b.reconcile();
         }
         "TAB_PRIMED" => {
             let mut b = bus.lock().unwrap();
@@ -1278,6 +1725,9 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
             if let Some(w) = b.workers.get_mut(&msg.role) {
                 w.primed = true;
                 w.canvas_armed = msg.canvas_armed;
+            }
+            if let Some(t) = b.life.prime.get_mut(&msg.role) {
+                t.answered();
             }
             if let Ok(nb) = serde_json::from_str::<serde_json::Value>(&msg.content) {
                 let name = nb
@@ -1296,26 +1746,13 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
                             "Tab [{}] notebook `{}` {}",
                             msg.role,
                             name,
-                            if selected {
-                                "selected"
-                            } else {
-                                "NOT found (create it once in AI Mode; see .factory/notebooks/)"
-                            }
+                            if selected { "selected" } else { "NOT found" }
                         ),
                     );
+                    if !selected {
+                        b.on_notebook_missing(&msg.role);
+                    }
                 }
-            }
-            if !b.recon_requested && recon::load_capabilities(&b.workspace).is_none() {
-                b.recon_requested = true;
-                b.outbound_frames
-                    .push_back(serde_json::json!({ "type": "RECON_REQUEST", "role": msg.role }));
-                b.log(
-                    "INFO",
-                    format!(
-                        "No AI Mode capabilities recorded yet; requested DOM recon from [{}]",
-                        msg.role
-                    ),
-                );
             }
             let primed_count = b.workers.values().filter(|w| w.primed).count();
             let total_slots = b.workers.len();
@@ -1330,29 +1767,20 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
                     msg.role, msg.canvas_armed
                 ),
             );
-            if primed_count == total_slots {
-                b.pending_toast = Some(format!(
-                    "All {} Google AI Mode + Canvas tabs are primed and ready!",
-                    total_slots
-                ));
-            }
+            b.reconcile();
             b.schedule_ready_dag_nodes();
         }
         "TAB_CLOSED" => {
             let mut b = bus.lock().unwrap();
-            if let Some(w) = b.workers.get_mut(&msg.role) {
-                w.primed = false;
-                w.canvas_armed = false;
-                w.busy_node = None;
-            }
+            b.release_tab(&msg.role);
             b.log(
                 "WARN",
                 format!(
-                    "Tab [{}] was closed in Chrome; re-priming replacement tab...",
+                    "Tab [{}] was closed in Chrome; re-priming that role only",
                     msg.role
                 ),
             );
-            b.enqueue_prime_swarm();
+            b.reconcile();
         }
         "RESPONSE_CAPTURED" => {
             if msg.role == "architect" {
@@ -1657,6 +2085,7 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
                             if let Some(st) = b.attachments.as_mut() {
                                 st.accept = caps.file_input_accept.clone();
                             }
+                            b.life.capabilities = Some(caps.clone());
                             b.log(
                                 "OK",
                                 format!(
@@ -1674,6 +2103,13 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
                 }
                 Err(e) => b.log("WARN", format!("DOM recon payload was not JSON: {}", e)),
             }
+            // Any answer settles recon for this session (an unusable one falls back to the
+            // capabilities recorded earlier), so a broken page never loops recon requests.
+            if let Some(t) = b.life.recon.as_mut() {
+                t.answered();
+            }
+            b.life.recon_done = true;
+            b.reconcile();
         }
         "ATTACH_RESULT" => {
             let mut b = bus.lock().unwrap();
@@ -1727,10 +2163,7 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
         }
         "DISPATCH_FAILED" => {
             let mut b = bus.lock().unwrap();
-            if let Some(w) = b.workers.get_mut(&msg.role) {
-                w.busy_node = None;
-                w.primed = false;
-            }
+            b.release_tab(&msg.role);
             if let Some(&idx) = b.node_lookup.get(&msg.node_id) {
                 if let Some(n) = b.dag_graph.node_weight_mut(idx) {
                     if n.state == DagNodeState::Running {
@@ -1742,11 +2175,11 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
             b.log(
                 "WARN",
                 format!(
-                    "Tab [{}] could not submit {} ({}); re-priming",
+                    "Tab [{}] could not submit {} ({}); re-priming that role",
                     msg.role, msg.msg_id, msg.content
                 ),
             );
-            b.enqueue_prime_swarm();
+            b.reconcile();
         }
         _ => {}
     }
@@ -1857,10 +2290,12 @@ fn start_cockpit_ipc_hub(bus: Arc<Mutex<SharedBus>>, bridge_port: u16, token: Ar
                 }
                 let _ = reader.get_ref().set_read_timeout(None);
                 let mut write_stream = stream;
-                {
+                let generation = {
                     let mut b = bus_conn.lock().unwrap();
                     b.bridge_connected = true;
-                }
+                    b.life.bridge_generation += 1;
+                    b.life.bridge_generation
+                };
 
                 // Reader loop: Native Host proxy -> SharedBus
                 let bus_reader = bus_conn.clone();
@@ -1921,7 +2356,27 @@ fn start_cockpit_ipc_hub(bus: Arc<Mutex<SharedBus>>, bridge_port: u16, token: Ar
                         break;
                     }
                 }
+                let mut b = bus_conn.lock().unwrap();
+                if b.life.bridge_generation == generation {
+                    b.bridge_connected = false;
+                    b.reconcile();
+                }
             });
+        }
+    });
+}
+
+/// Drives `SharedBus::reconcile` every 2 s, so request timeouts, retries and back-off advance
+/// even when the extension is silent.
+fn start_lifecycle_ticker(bus: Arc<Mutex<SharedBus>>) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(2));
+        match bus.lock() {
+            Ok(mut b) => b.reconcile(),
+            Err(_) => {
+                error!("lifecycle ticker stopped: the shared bus lock is poisoned");
+                return;
+            }
         }
     });
 }
@@ -2037,10 +2492,7 @@ impl CockpitView {
         self.intent_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         let mut b = self.bus.lock().unwrap();
-        let any_primed = b.workers.values().any(|w| w.primed);
-        if !any_primed {
-            b.enqueue_prime_swarm();
-        }
+        b.reconcile();
         let worker_count = b
             .workers
             .values()
@@ -2233,7 +2685,7 @@ impl Render for CockpitView {
                                     .primary()
                                     .small()
                                     .icon(IconName::Play)
-                                    .label("Prime AI Mode + Canvas Tabs")
+                                    .label("Re-prime All Tabs (manual)")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_prime_swarm(window, cx);
                                     })),
@@ -2267,7 +2719,7 @@ impl Render for CockpitView {
                                 Button::new("btn-notebooks-synced")
                                     .small()
                                     .icon(IconName::Check)
-                                    .label("Mark Notebooks Synced")
+                                    .label("Mark Notebooks Synced (manual)")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.mark_notebooks_synced(window, cx);
                                     })),
@@ -2680,8 +3132,9 @@ fn main() {
         swarm_ext::notebooks::materialize(&ws, &project_name, &dag_schema_json).unwrap_or_default();
     let selector_registry = selectors::load_or_init(&ws);
     let mut attachments = AttachmentStore::open(&ws).ok();
-    if let (Some(st), Some(caps)) = (attachments.as_mut(), recon::load_capabilities(&ws)) {
-        st.accept = caps.file_input_accept;
+    let known_caps = recon::load_capabilities(&ws);
+    if let (Some(st), Some(caps)) = (attachments.as_mut(), known_caps.as_ref()) {
+        st.accept = caps.file_input_accept.clone();
     }
     let lessons = LessonBook::load(&ws);
 
@@ -2701,7 +3154,7 @@ fn main() {
         notebooks,
         selector_registry,
         lessons,
-        recon_requested: false,
+        life: LifeState::new(known_caps),
         dag_intent: String::new(),
         dag_graph: StableDiGraph::new(),
         node_lookup: HashMap::new(),
@@ -2712,7 +3165,7 @@ fn main() {
             level: "OK".into(),
             text: "Zero-CDP Google AI Mode + Canvas Orchestrator v14.0 starting...".into(),
         }],
-        status: "Click 'Prime AI Mode + Canvas Tabs' (Ctrl+P) to spawn & auto-arm Chrome tabs"
+        status: "[offline] Waiting for the Chrome extension; tabs open and prime by themselves"
             .into(),
         last_checkpoint: None,
     };
@@ -2725,7 +3178,7 @@ fn main() {
         initial_bus.log(
             "WARN",
             format!(
-                "Notebook drift in {} role(s): {:?}. Paste INSTRUCTIONS.md + sources/ into each AI Mode notebook, then click 'Mark Notebooks Synced'.",
+                "Notebook drift in {} role(s): {:?}. Notebooks the swarm uses are provisioned automatically once Chrome connects.",
                 drift.len(),
                 drift.keys().collect::<Vec<_>>()
             ),
@@ -2733,6 +3186,7 @@ fn main() {
     }
     let bus = Arc::new(Mutex::new(initial_bus));
 
+    start_lifecycle_ticker(bus.clone());
     match hub_token {
         Ok(token) => start_cockpit_ipc_hub(bus.clone(), bridge_port, Arc::new(token)),
         // Without a token the hub would accept anyone on this machine, so it stays off.
@@ -2810,7 +3264,7 @@ mod v14_wiring_tests {
             workers,
             outbound_queue: VecDeque::new(),
             outbound_frames: VecDeque::new(),
-            recon_requested: false,
+            life: LifeState::new(None),
             dag_intent: String::new(),
             dag_graph: StableDiGraph::new(),
             node_lookup: HashMap::new(),
@@ -2994,6 +3448,505 @@ mod v14_wiring_tests {
         bus.load_petgraph_dag(graph).unwrap();
         let (_, _, nodes) = bus.journal.load_latest_incomplete_run().unwrap().unwrap();
         assert_eq!(nodes[0].kind, NodeKind::Research);
+    }
+
+    // ---------- E1 lifecycle / E2 provisioning ----------
+
+    fn frame_types(b: &mut SharedBus) -> Vec<String> {
+        b.outbound_frames
+            .drain(..)
+            .map(|f| f["type"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn take_frames(b: &mut SharedBus) -> Vec<serde_json::Value> {
+        b.outbound_frames.drain(..).collect()
+    }
+
+    fn notebook_caps() -> AiModeCapabilities {
+        AiModeCapabilities {
+            notebook_picker_present: true,
+            ..Default::default()
+        }
+    }
+
+    /// Bridge up, signed in, recon done, notebooks supported; nothing primed or synced.
+    fn booted_bus(tag: &str) -> SharedBus {
+        let mut b = bus_for(tag);
+        fs::write(b.workspace.join(".factory/VISION.md"), "# Vision\n").unwrap();
+        b.refresh_notebooks();
+        for w in b.workers.values_mut() {
+            w.primed = false;
+        }
+        b.life.auth = Auth::SignedIn;
+        b.life.recon_done = true;
+        b.life.capabilities = Some(notebook_caps());
+        b
+    }
+
+    fn sync_all(b: &mut SharedBus) {
+        let slugs: Vec<String> = b.notebooks.roles.keys().cloned().collect();
+        for slug in slugs {
+            b.notebooks.mark_synced(&slug, "t");
+        }
+    }
+
+    fn good_report(b: &SharedBus, slug: &str) -> String {
+        let text = fs::read_to_string(
+            b.workspace
+                .join(".factory/notebooks")
+                .join(slug)
+                .join("INSTRUCTIONS.md"),
+        )
+        .unwrap();
+        let sources: Vec<String> = b.notebooks.roles[slug]
+            .sources
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "step": "done",
+            "created": true,
+            "instructionsSha": swarm_ext::sha256_hex(provision::normalized_instructions(&text).as_bytes()),
+            "sources": sources
+        })
+        .to_string()
+    }
+
+    fn provision_job(frames: &[serde_json::Value]) -> serde_json::Value {
+        frames
+            .iter()
+            .find(|f| f["type"] == "PROVISION_NOTEBOOK")
+            .cloned()
+            .expect("PROVISION_NOTEBOOK frame")
+    }
+
+    fn prime_roles(frames: &[serde_json::Value]) -> Vec<Vec<String>> {
+        frames
+            .iter()
+            .filter(|f| f["type"] == "PRIME_ROLES")
+            .map(|f| serde_json::from_value(f["roles"].clone()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn boot_walks_probe_recon_provision_prime_to_ready_without_a_human() {
+        let mut b = bus_for("boot");
+        fs::write(b.workspace.join(".factory/VISION.md"), "# Vision\n").unwrap();
+        b.refresh_notebooks();
+        b.bridge_connected = false;
+        for w in b.workers.values_mut() {
+            w.primed = false;
+        }
+        let bus = Arc::new(Mutex::new(b));
+        let send = |m: InboundBridgeMsg| handle_inbound_bridge_message(&bus, m);
+
+        send(inbound("BRIDGE_HANDSHAKE", "", "", "", ""));
+        {
+            let mut b = bus.lock().unwrap();
+            assert_eq!(
+                frame_types(&mut b),
+                vec!["SELECTOR_REGISTRY", "NOTEBOOK_MAP", "AUTH_PROBE"]
+            );
+            assert_eq!(b.life.phase, Phase::Calibrating);
+            assert!(b.status.starts_with("[calibrating]"), "{}", b.status);
+        }
+        send(inbound(
+            "AUTH_STATE",
+            UTILITY_ROLE,
+            "",
+            "",
+            r#"{"signedIn":true,"humanGate":""}"#,
+        ));
+        {
+            let mut b = bus.lock().unwrap();
+            let frames = take_frames(&mut b);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0]["type"], "RECON_REQUEST");
+            assert_eq!(frames[0]["role"], UTILITY_ROLE);
+        }
+        let dump = serde_json::json!({ "url": "https://www.google.com/search?udm=50",
+            "elements": [{ "tag": "BUTTON", "text": "Notebooks" }] });
+        send(inbound(
+            "RECON_DUMP",
+            UTILITY_ROLE,
+            "",
+            "",
+            &dump.to_string(),
+        ));
+
+        // Notebooks sync one at a time, in pool order; each tab primes once its notebook is in.
+        let mut primed_batches = Vec::new();
+        for slug in ["architect", "reviewer", "worker"] {
+            let (msg_id, report) = {
+                let mut b = bus.lock().unwrap();
+                assert_eq!(b.life.phase, Phase::Provisioning);
+                let frames = take_frames(&mut b);
+                primed_batches.extend(prime_roles(&frames));
+                let job = provision_job(&frames);
+                assert_eq!(job["role"], slug);
+                assert_eq!(job["notebook"], format!("DF demo - {slug}"));
+                assert_eq!(job["setInstructions"], true);
+                let msg_id = job["msgId"].as_str().unwrap().to_string();
+                let (manifest, blobs) = reassemble(&frames, &msg_id);
+                assert_eq!(manifest["compactPrompt"], "");
+                assert_eq!(blobs.len(), 1);
+                assert_eq!(blobs[0].reference.name, "VISION.md");
+                assert_eq!(blobs[0].bytes, b"# Vision\n");
+                (msg_id, good_report(&b, slug))
+            };
+            send(inbound(
+                "NOTEBOOK_PROVISIONED",
+                UTILITY_ROLE,
+                slug,
+                &msg_id,
+                &report,
+            ));
+            let b = bus.lock().unwrap();
+            assert!(b.notebooks.roles[slug].drift().is_empty(), "{slug} synced");
+        }
+        {
+            let mut b = bus.lock().unwrap();
+            let frames = take_frames(&mut b);
+            assert!(frames.iter().any(|f| f["type"] == "NOTEBOOK_MAP"));
+            primed_batches.extend(prime_roles(&frames));
+            assert_eq!(
+                primed_batches,
+                vec![
+                    vec!["architect".to_string()],
+                    vec!["reviewer-1".to_string()],
+                    vec!["worker-1".to_string()]
+                ]
+            );
+            assert_eq!(b.life.phase, Phase::Priming);
+            let saved = NotebookManifest::load(&b.workspace);
+            for slug in ["architect", "reviewer", "worker"] {
+                assert!(
+                    saved.roles[slug].drift().is_empty(),
+                    "{slug} synced state persisted"
+                );
+            }
+            assert!(
+                !saved.roles["healer"].drift().is_empty(),
+                "unused notebooks are left alone"
+            );
+        }
+        for role in ["architect", "reviewer-1", "worker-1"] {
+            send(inbound("TAB_PRIMED", role, "", "", "{}"));
+        }
+        let mut b = bus.lock().unwrap();
+        assert_eq!(b.life.phase, Phase::Ready);
+        assert!(b.status.starts_with("[ready]"), "{}", b.status);
+        assert!(b.pending_toast.is_some());
+        assert!(prime_roles(&take_frames(&mut b)).is_empty());
+        assert!(b
+            .outbound_queue
+            .iter()
+            .all(|m| m.msg_type != "PRIME_SWARM_TABS"));
+    }
+
+    #[test]
+    fn signed_out_pauses_priming_and_dispatch_and_reprobes() {
+        let mut b = booted_bus("signedout");
+        b.life.auth = Auth::Unknown;
+        let graph: IncomingDagGraph = serde_json::from_value(serde_json::json!({
+            "nodes": [{ "id": "util", "target_file": "app/util.py", "prompt": "p" }]
+        }))
+        .unwrap();
+        b.load_petgraph_dag(graph).unwrap();
+        let bus = Arc::new(Mutex::new(b));
+        let signed_out = r#"{"signedIn":false,"humanGate":""}"#;
+        handle_inbound_bridge_message(
+            &bus,
+            inbound("AUTH_STATE", UTILITY_ROLE, "", "", signed_out),
+        );
+        {
+            let mut b = bus.lock().unwrap();
+            assert_eq!(b.life.phase, Phase::AuthRequired);
+            assert!(b.status.contains("signed out"), "{}", b.status);
+            assert_eq!(
+                frame_types(&mut b),
+                vec!["AUTH_PROBE"],
+                "first probe goes out at once"
+            );
+        }
+        // The answer to that probe: still signed out, so the next probe waits for REPROBE_MS.
+        handle_inbound_bridge_message(
+            &bus,
+            inbound("AUTH_STATE", UTILITY_ROLE, "", "", signed_out),
+        );
+        let mut b = bus.lock().unwrap();
+        let frames = take_frames(&mut b);
+        assert!(frames.is_empty(), "{frames:?}");
+        b.schedule_ready_dag_nodes();
+        assert!(b.outbound_queue.is_empty(), "no DAG work while signed out");
+        let now = b.life.now_ms();
+        b.reconcile_at(now + lifecycle::REPROBE_MS + 1);
+        assert_eq!(frame_types(&mut b), vec!["AUTH_PROBE"]);
+    }
+
+    #[test]
+    fn a_human_gate_pauses_everything_until_a_probe_clears_it() {
+        let b = booted_bus("gate");
+        let bus = Arc::new(Mutex::new(b));
+        handle_inbound_bridge_message(
+            &bus,
+            inbound(
+                "AUTH_STATE",
+                "worker-1",
+                "",
+                "",
+                r#"{"signedIn":true,"humanGate":"captcha"}"#,
+            ),
+        );
+        {
+            let mut b = bus.lock().unwrap();
+            assert_eq!(b.life.phase, Phase::HumanGate);
+            assert!(b.status.contains("captcha"), "{}", b.status);
+            assert!(b
+                .logs
+                .iter()
+                .any(|l| l.text.contains("reports a human check: captcha")));
+            assert!(prime_roles(&take_frames(&mut b)).is_empty());
+        }
+        handle_inbound_bridge_message(
+            &bus,
+            inbound(
+                "AUTH_STATE",
+                UTILITY_ROLE,
+                "",
+                "",
+                r#"{"signedIn":true,"humanGate":""}"#,
+            ),
+        );
+        let b = bus.lock().unwrap();
+        assert_eq!(b.life.phase, Phase::Provisioning);
+    }
+
+    #[test]
+    fn a_bad_read_back_is_not_marked_synced_and_three_failures_skip_the_notebook() {
+        let mut b = booted_bus("failures");
+        b.reconcile_at(1);
+        let bus = Arc::new(Mutex::new(b));
+        let wrong = serde_json::json!({ "ok": true, "instructionsSha": "0".repeat(64), "sources": ["VISION.md"] })
+            .to_string();
+        for attempt in 1..=lifecycle::MAX_PROVISION_FAILURES {
+            let msg_id = {
+                let mut b = bus.lock().unwrap();
+                let frames = take_frames(&mut b);
+                let job = provision_job(&frames);
+                assert_eq!(job["role"], "architect", "attempt {attempt}");
+                assert!(!prime_roles(&frames)
+                    .iter()
+                    .flatten()
+                    .any(|r| r == "architect"));
+                job["msgId"].as_str().unwrap().to_string()
+            };
+            handle_inbound_bridge_message(
+                &bus,
+                inbound(
+                    "NOTEBOOK_PROVISIONED",
+                    UTILITY_ROLE,
+                    "architect",
+                    &msg_id,
+                    &wrong,
+                ),
+            );
+            let b = bus.lock().unwrap();
+            assert_eq!(b.life.sync_failures["architect"], attempt);
+            assert!(!b.notebooks.roles["architect"].drift().is_empty());
+        }
+        let mut b = bus.lock().unwrap();
+        assert!(b.logs.iter().any(|l| l
+            .text
+            .contains("instructions read back from the page do not match")));
+        assert!(b
+            .logs
+            .iter()
+            .any(|l| l.text.contains("its tabs prime without it")));
+        let frames = take_frames(&mut b);
+        assert_eq!(provision_job(&frames)["role"], "reviewer");
+        assert_eq!(prime_roles(&frames), vec![vec!["architect".to_string()]]);
+    }
+
+    #[test]
+    fn a_provision_timeout_counts_as_a_failure_and_is_retried() {
+        let mut b = booted_bus("prov-timeout");
+        b.reconcile_at(1);
+        let first = provision_job(&take_frames(&mut b));
+        b.reconcile_at(1 + lifecycle::PROVISION_TIMEOUT_MS);
+        let second = provision_job(&take_frames(&mut b));
+        assert_eq!(second["role"], "architect");
+        assert_ne!(second["msgId"], first["msgId"]);
+        assert_eq!(b.life.sync_failures["architect"], 1);
+        assert_eq!(b.life.provision.as_ref().unwrap().track.attempts, 2);
+        assert!(b
+            .logs
+            .iter()
+            .any(|l| l.text.contains("provisioning timed out")));
+    }
+
+    #[test]
+    fn a_lost_tab_is_re_primed_alone_and_its_node_requeued() {
+        let mut b = booted_bus("lost-tab");
+        sync_all(&mut b);
+        for w in b.workers.values_mut() {
+            w.primed = true;
+        }
+        b.reconcile_at(1);
+        assert_eq!(b.life.phase, Phase::Ready);
+        let graph: IncomingDagGraph = serde_json::from_value(serde_json::json!({
+            "nodes": [{ "id": "util", "target_file": "app/util.py", "prompt": "p" }]
+        }))
+        .unwrap();
+        b.load_petgraph_dag(graph).unwrap();
+        b.schedule_ready_dag_nodes();
+        let running_on = b.outbound_queue.pop_front().unwrap().role;
+        b.outbound_frames.clear();
+        let bus = Arc::new(Mutex::new(b));
+        handle_inbound_bridge_message(&bus, inbound("TAB_CLOSED", &running_on, "", "", ""));
+        let mut b = bus.lock().unwrap();
+        assert_eq!(
+            prime_roles(&take_frames(&mut b)),
+            vec![vec![running_on.clone()]]
+        );
+        assert!(b
+            .outbound_queue
+            .iter()
+            .all(|m| m.msg_type != "PRIME_SWARM_TABS"));
+        let idx = b.node_lookup["util"];
+        assert_eq!(b.dag_graph[idx].state, DagNodeState::Pending);
+        assert!(b.workers[&running_on].busy_node.is_none());
+        assert_eq!(b.life.phase, Phase::Priming);
+        drop(b);
+        handle_inbound_bridge_message(
+            &bus,
+            inbound(
+                "DISPATCH_FAILED",
+                "architect",
+                "",
+                "m1",
+                "prompt input not found",
+            ),
+        );
+        let mut b = bus.lock().unwrap();
+        assert_eq!(
+            prime_roles(&take_frames(&mut b)),
+            vec![vec!["architect".to_string()]]
+        );
+    }
+
+    #[test]
+    fn an_unanswered_prime_is_retried_after_back_off() {
+        let mut b = booted_bus("prime-retry");
+        sync_all(&mut b);
+        b.reconcile_at(1);
+        assert_eq!(
+            prime_roles(&take_frames(&mut b)),
+            vec![vec![
+                "architect".to_string(),
+                "reviewer-1".into(),
+                "worker-1".into()
+            ]]
+        );
+        b.reconcile_at(lifecycle::PRIME_TIMEOUT_MS);
+        assert!(prime_roles(&take_frames(&mut b)).is_empty());
+        b.reconcile_at(1 + lifecycle::PRIME_TIMEOUT_MS + lifecycle::prime_backoff_ms(1));
+        assert_eq!(prime_roles(&take_frames(&mut b)).len(), 1);
+        assert_eq!(b.life.prime["worker-1"].attempts, 2);
+    }
+
+    #[test]
+    fn a_handshake_keeps_roles_the_extension_still_holds() {
+        let mut b = booted_bus("handshake");
+        for w in b.workers.values_mut() {
+            w.primed = true;
+        }
+        b.life
+            .prime
+            .insert("worker-1".into(), Track::start(None, 0));
+        let bus = Arc::new(Mutex::new(b));
+        let mut hs = inbound("BRIDGE_HANDSHAKE", "", "", "", "");
+        hs.roles = vec!["architect".into()];
+        handle_inbound_bridge_message(&bus, hs);
+        let b = bus.lock().unwrap();
+        assert!(b.workers["architect"].primed);
+        assert!(!b.workers["worker-1"].primed && !b.workers["reviewer-1"].primed);
+        assert_eq!(
+            b.life.auth,
+            Auth::Unknown,
+            "a new extension session re-probes auth"
+        );
+        assert!(b.life.recon_done, "capabilities survive a reconnect");
+        assert!(b.life.prime.is_empty());
+    }
+
+    #[test]
+    fn a_tab_missing_its_synced_notebook_triggers_one_re_provision() {
+        let mut b = booted_bus("nb-missing");
+        sync_all(&mut b);
+        let bus = Arc::new(Mutex::new(b));
+        let missing = r#"{"notebook":"DF demo - worker","notebookSelected":false}"#;
+        handle_inbound_bridge_message(&bus, inbound("TAB_PRIMED", "worker-1", "", "", missing));
+        {
+            let mut b = bus.lock().unwrap();
+            assert!(!b.notebooks.roles["worker"].drift().is_empty());
+            assert_eq!(provision_job(&take_frames(&mut b))["role"], "worker");
+            let slug = "worker".to_string();
+            b.notebooks.mark_synced(&slug, "t");
+            b.life.provision = None;
+        }
+        handle_inbound_bridge_message(&bus, inbound("TAB_PRIMED", "worker-1", "", "", missing));
+        let b = bus.lock().unwrap();
+        assert!(
+            b.notebooks.roles["worker"].drift().is_empty(),
+            "only once per session"
+        );
+    }
+
+    #[test]
+    fn reports_for_unknown_jobs_and_unreadable_reports_are_handled() {
+        let mut b = booted_bus("unknown-report");
+        b.on_notebook_provisioned("nope", "{}");
+        assert!(b.logs.iter().any(|l| l.text.contains("unknown job nope")));
+        b.reconcile_at(1);
+        let id = provision_job(&take_frames(&mut b))["msgId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        b.on_notebook_provisioned(&id, "not json");
+        assert!(b
+            .logs
+            .iter()
+            .any(|l| l.text.contains("step `report` failed")));
+        assert_eq!(b.life.sync_failures["architect"], 1);
+    }
+
+    #[test]
+    fn unprimed_tabs_get_no_dag_work_until_they_are_primed() {
+        let mut b = booted_bus("unprimed");
+        let graph: IncomingDagGraph = serde_json::from_value(serde_json::json!({
+            "nodes": [{ "id": "util", "target_file": "app/util.py", "prompt": "p" }]
+        }))
+        .unwrap();
+        b.load_petgraph_dag(graph).unwrap();
+        b.schedule_ready_dag_nodes();
+        assert!(b.outbound_queue.is_empty());
+        b.workers.get_mut("worker-1").unwrap().primed = true;
+        b.schedule_ready_dag_nodes();
+        assert_eq!(b.outbound_queue.pop_front().unwrap().role, "worker-1");
+    }
+
+    #[test]
+    fn without_notebook_support_tabs_prime_straight_away() {
+        let mut b = booted_bus("no-notebooks");
+        b.life.capabilities = Some(AiModeCapabilities::default());
+        b.reconcile_at(1);
+        let frames = take_frames(&mut b);
+        assert!(!frames.iter().any(|f| f["type"] == "PROVISION_NOTEBOOK"));
+        assert_eq!(prime_roles(&frames).len(), 1);
+        assert_eq!(b.life.phase, Phase::Priming);
     }
 
     /// The loopback hub must ignore anything that does not open with the session token:

@@ -4,7 +4,7 @@
 
   // Defaults mirror swarm_ext::selectors::default_registry(); the cockpit can override every key.
   const DEFAULT_REGISTRY = {
-    version: 1,
+    version: 2,
     promptInput: ["textarea[aria-label*='Ask']", "textarea[placeholder*='Ask']", "textarea", "[contenteditable='true'][role='textbox']", "[contenteditable='true']"],
     sendButton: ["button[aria-label*='Send']", "button[aria-label*='Submit']", "button[type='submit']"],
     stopButton: ["button[aria-label*='Stop']", "button[aria-label*='Cancel']"],
@@ -19,6 +19,21 @@
     canvasPane: ["[data-canvas-content]", "[aria-label*='Canvas'] pre code", "[aria-label*='Canvas'] [contenteditable='true']"],
     responseCode: ["[role='region'] pre code", "pre code"],
     reconRoots: ["form", "[role='search']", "[role='dialog']", "[role='menu']", "[role='listbox']", "nav", "aside"],
+    notebooksNavText: ["notebooks"],
+    newNotebookText: ["new notebook", "create notebook", "create a notebook"],
+    notebookTitleInput: ["[role='dialog'] input[type='text']", "input[aria-label*='name' i]", "input[aria-label*='title' i]", "input[placeholder*='name' i]", "input[placeholder*='title' i]"],
+    notebookMoreText: ["more options", "more actions", "more"],
+    editInstructionsText: ["edit instructions", "instructions"],
+    instructionsInput: ["[role='dialog'] textarea", "textarea[aria-label*='instruction' i]", "[role='dialog'] [contenteditable='true']"],
+    saveText: ["save", "done", "create"],
+    addSourcesText: ["add sources", "add source"],
+    sourceItem: ["[data-source-name]", "[data-source-id]", "[aria-label*='sources' i] [role='listitem']"],
+    removeSourceText: ["remove source", "delete source", "remove", "delete"],
+    confirmText: ["delete", "remove", "confirm"],
+    signInLink: ["a[href*='accounts.google.com/ServiceLogin']", "a[href*='accounts.google.com/signin']", "a[aria-label='Sign in']"],
+    accountMarker: ["a[href*='accounts.google.com/SignOutOptions']", "[aria-label*='Google Account']"],
+    humanGateMarkers: ["iframe[src*='recaptcha']", "#captcha-form", "form[action*='/sorry/']"],
+    humanGateText: ["unusual traffic", "not a robot"],
     uploadTimeoutMs: 30000
   };
   let REG = { ...DEFAULT_REGISTRY };
@@ -465,6 +480,219 @@
     stampHud(`RECON SENT [${assignedRole.toUpperCase()}] ${elements.length} EL`, "idle");
   }
 
+  // ---------- Auth and human gates ----------
+  // signedIn: true (account marker), false (sign-in link), null (neither: selectors unverified).
+  // A gate is a captcha or unusual-traffic page; its text is only trusted when the AI Mode prompt
+  // is absent, so an answer that merely mentions "unusual traffic" never pauses the swarm.
+  function probeAuth() {
+    let humanGate = "";
+    if (location.pathname.startsWith("/sorry")) {
+      humanGate = "unusual-traffic page";
+    } else if (REG.humanGateMarkers.some((sel) => qsAllDeep(sel).length > 0)) {
+      humanGate = "captcha";
+    } else if (!findPromptInput()) {
+      const body = (document.body && (document.body.innerText || document.body.textContent) || "").toLowerCase();
+      humanGate = REG.humanGateText.find((t) => body.includes(String(t).toLowerCase())) || "";
+    }
+    let signedIn = null;
+    if (firstDeep(REG.accountMarker, { visible: false })) signedIn = true;
+    else if (firstDeep(REG.signInLink, { visible: false })) signedIn = false;
+    return { signedIn, humanGate };
+  }
+
+  let lastReportedGate = "";
+  function reportAuth(state) {
+    lastReportedGate = state.humanGate;
+    post({ type: "AUTH_STATE", content: JSON.stringify(state) });
+  }
+
+  // ---------- Notebook provisioning ----------
+  class StepError extends Error {
+    constructor(step, message) {
+      super(message);
+      this.step = step;
+    }
+  }
+
+  function need(value, step, message) {
+    if (!value) throw new StepError(step, message);
+    return value;
+  }
+
+  function dialogRoot() {
+    const dialogs = qsAllDeep("[role='dialog'], dialog[open]").filter(isVisible);
+    return dialogs.length ? dialogs[dialogs.length - 1] : document;
+  }
+
+  function valueOf(el) {
+    return typeof el.value === "string" ? el.value : (el.innerText || el.textContent || "");
+  }
+
+  function normalizeInstructions(text) {
+    return String(text || "").replace(/\r\n/g, "\n").replace(/\s+$/, "");
+  }
+
+  async function sha256Text(text) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  // Mirrors provision::source_matches in dagi-core.
+  function sourceMatches(local, seen) {
+    const a = String(local).toLowerCase();
+    const b = String(seen).trim().toLowerCase();
+    const dot = a.lastIndexOf(".");
+    return a === b || (dot > 0 && a.slice(0, dot) === b);
+  }
+
+  function sourceItems() {
+    const seen = new Set();
+    const out = [];
+    for (const sel of REG.sourceItem) {
+      for (const el of qsAllDeep(sel)) {
+        if (seen.has(el) || !isVisible(el)) continue;
+        seen.add(el);
+        const name = el.getAttribute("data-source-name") || (el.innerText || "").trim().split("\n")[0].trim();
+        if (name) out.push({ el, name });
+      }
+    }
+    return out;
+  }
+
+  function listedSources() {
+    return sourceItems().map((s) => s.name);
+  }
+
+  function escapeKey() {
+    const target = dialogRoot();
+    for (const t of target === document ? [document] : [target, document]) {
+      t.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    }
+  }
+
+  async function openOrCreateNotebook(name) {
+    const nav = findClickableByText(REG.notebooksNavText);
+    if (nav) {
+      nav.click();
+      await sleep(400);
+    }
+    const existing = await waitFor(() => findClickableByText([name], { exact: true }), 2500);
+    if (existing) {
+      existing.click();
+      await sleep(600);
+      return false;
+    }
+    need(findClickableByText(REG.newNotebookText), "create-notebook", "no new-notebook control").click();
+    const title = need(await waitFor(() => firstDeep(REG.notebookTitleInput), 4000), "notebook-title", "no notebook title input");
+    setPromptText(title, name);
+    await sleep(200);
+    const confirm = findClickableByText(REG.saveText, { exact: true, root: dialogRoot() });
+    if (confirm) confirm.click();
+    else title.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+    await sleep(800);
+    return true;
+  }
+
+  async function openInstructionsEditor() {
+    need(findClickableByText(REG.notebookMoreText), "notebook-more", "no notebook menu").click();
+    const edit = need(await waitFor(() => findClickableByText(REG.editInstructionsText), 2500), "edit-instructions", "no edit-instructions item");
+    edit.click();
+    return need(await waitFor(() => firstDeep(REG.instructionsInput), 4000), "instructions-input", "no instructions editor");
+  }
+
+  async function writeInstructions(text) {
+    const box = await openInstructionsEditor();
+    if (normalizeInstructions(valueOf(box)) !== normalizeInstructions(text)) setPromptText(box, text);
+    await sleep(150);
+    need(findClickableByText(REG.saveText, { exact: true, root: dialogRoot() }), "save-instructions", "no save button").click();
+    await waitFor(() => !isVisible(box), 3000);
+  }
+
+  async function readInstructions() {
+    const box = await openInstructionsEditor();
+    const text = valueOf(box);
+    escapeKey();
+    await waitFor(() => !isVisible(box), 2000);
+    return text;
+  }
+
+  async function removeSource(name) {
+    const item = sourceItems().find((s) => sourceMatches(name, s.name));
+    if (!item) return;
+    const btn = need(findClickableByText(REG.removeSourceText, { root: item.el }), "remove-source", `no remove control for ${name}`);
+    btn.click();
+    await sleep(250);
+    const dialog = dialogRoot();
+    if (dialog !== document) {
+      const confirm = findClickableByText(REG.confirmText, { exact: true, root: dialog });
+      if (confirm) confirm.click();
+    }
+    need(await waitFor(() => !listedSources().some((s) => sourceMatches(name, s)), 4000), "remove-source", `${name} is still listed`);
+  }
+
+  async function uploadSources(specs) {
+    const missing = specs.filter((f) => !listedSources().some((s) => sourceMatches(f.name, s)));
+    if (!missing.length) return;
+    need(findClickableByText(REG.addSourcesText), "add-sources", "no add-sources control").click();
+    await sleep(400);
+    const scope = dialogRoot();
+    const input = firstDeep(REG.fileInput, { visible: false, root: scope }) || firstDeep(REG.fileInput, { visible: false });
+    // A single-file input takes one source per round; the rest follow in the next round.
+    const batch = input && !input.multiple ? missing.slice(0, 1) : missing;
+    const files = toFiles(batch);
+    if (input) {
+      input.files = makeDataTransfer(files).files; // never input.click(): it opens the OS picker
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    } else {
+      const target = scope === document ? document.body : scope;
+      const dt = makeDataTransfer(files);
+      for (const type of ["dragenter", "dragover", "drop"]) {
+        target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
+      }
+    }
+    const timeout = Number(REG.uploadTimeoutMs) || 30000;
+    const done = await waitFor(() => batch.every((f) => listedSources().some((s) => sourceMatches(f.name, s))), timeout, 250);
+    need(done, "upload-sources", "uploaded sources did not appear");
+    if (batch.length < missing.length) await uploadSources(specs);
+  }
+
+  const runningProvisions = new Set();
+
+  async function provisionNotebook(job) {
+    const result = { ok: false, step: "start", created: false, instructionsSha: "", sources: [], error: "" };
+    try {
+      const auth = probeAuth();
+      if (auth.humanGate) {
+        reportAuth(auth);
+        throw new StepError("human-gate", auth.humanGate);
+      }
+      result.step = "open-notebook";
+      stampHud(`PROVISIONING ${job.notebook}`, "warn");
+      result.created = await openOrCreateNotebook(need(job.notebook, "open-notebook", "job has no notebook name"));
+      if (job.setInstructions !== false && job.instructions) {
+        result.step = "write-instructions";
+        await writeInstructions(job.instructions);
+      }
+      result.step = "remove-sources";
+      for (const name of job.removeSources || []) await removeSource(name);
+      result.step = "upload-sources";
+      await uploadSources(job.files || []);
+      result.step = "read-back";
+      result.instructionsSha = await sha256Text(normalizeInstructions(await readInstructions()));
+      result.sources = listedSources();
+      result.ok = true;
+      result.step = "done";
+      stampHud(`PROVISIONED ${job.notebook}`, "primed");
+    } catch (err) {
+      if (err instanceof StepError) result.step = err.step;
+      result.error = (err && err.message) || String(err);
+      result.sources = listedSources();
+      stampHud(`PROVISION FAIL ${result.step}`, "warn");
+    }
+    post({ type: "NOTEBOOK_PROVISIONED", msgId: job.msgId, nodeId: job.role || "", content: JSON.stringify(result) });
+  }
+
   // ---------- Priming ----------
   async function primeTabSequence(role, armCanvas, notebook) {
     assignedRole = role || assignedRole;
@@ -496,6 +724,24 @@
     if (msg.type === "PRIME_TAB") {
       applyRegistry(msg.registry);
       primeTabSequence(msg.role, Boolean(msg.armCanvas), msg.notebook || "");
+      return;
+    }
+    if (msg.type === "ASSIGN_ROLE") {
+      assignedRole = msg.role || assignedRole;
+      applyRegistry(msg.registry);
+      stampHud(`UTILITY TAB [${assignedRole.toUpperCase()}]`, "idle");
+      return;
+    }
+    if (msg.type === "AUTH_PROBE") {
+      waitForPromptHydration(6000).then(() => reportAuth(probeAuth()));
+      return;
+    }
+    if (msg.type === "PROVISION_NOTEBOOK") {
+      // A re-delivery while the same job is still running (background resumes after a page
+      // load) must not start a second, concurrent run.
+      if (runningProvisions.has(msg.msgId)) return;
+      runningProvisions.add(msg.msgId);
+      provisionNotebook(msg).finally(() => runningProvisions.delete(msg.msgId));
       return;
     }
     if (msg.type === "RECON_DUMP") {
@@ -545,6 +791,13 @@
       post({ type: "RESPONSE_CAPTURED", msgId: completed.msgId, role: completed.role || assignedRole, nodeId: completed.nodeId || "", content: text });
     }
   }, 400);
+
+  // A gate can appear mid-run (captcha after many prompts): report changes from any assigned tab.
+  setInterval(() => {
+    if (assignedRole === "unassigned") return;
+    const state = probeAuth();
+    if (state.humanGate !== lastReportedGate) reportAuth(state);
+  }, 5000);
 
   stampHud("AI MODE + CANVAS BRIDGE STANDBY (v14)", "idle");
 })();

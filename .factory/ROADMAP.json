@@ -45,14 +45,16 @@
     },
     {
       "id": "E1-auto-prime",
-      "status": "planned",
-      "summary": "System state machine (BrowserUp..Running, HumanGate); auto-prime when bridge, auth and provisioning are ready; health loop re-primes lost roles.",
-      "acceptance": []
+      "status": "done",
+      "summary": "lifecycle::decide (Offline, HumanGate, AuthRequired, Calibrating, Provisioning, Priming, Degraded, Ready) drives the cockpit every event and every 2 s; PRIME_ROLES re-primes missing roles only, with timeouts and back-off.",
+      "acceptance": [
+        "lifecycle.feature"
+      ]
     },
     {
       "id": "E2-notebook-provisioning",
-      "status": "planned",
-      "summary": "Pure provisioning planner in dagi-core (desired vs observed -> actions); PROVISION_NOTEBOOK / NOTEBOOK_PROVISIONED; content.js creates notebooks, sets instructions, syncs sources, reads back before mark_synced.",
+      "status": "done",
+      "summary": "Pure provisioning planner in dagi-core (desired vs observed -> actions); PROVISION_NOTEBOOK / NOTEBOOK_PROVISIONED; content.js creates notebooks, sets instructions, syncs sources, reads back before mark_synced. Verified against fixtures; the live AI Mode notebook UI is unverified (A10, INFRA-001).",
       "acceptance": [
         "notebooks.feature"
       ]

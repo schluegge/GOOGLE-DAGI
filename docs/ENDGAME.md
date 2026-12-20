@@ -137,8 +137,8 @@ the person at the desk.
 
 | ID | Deliverable | Verifiable here? |
 |---|---|---|
-| E1 | System state machine and auto-prime on Primed-readiness; health loop re-primes lost roles | Yes: bus tests |
-| E2 | Provisioning planner (dagi-core), wire messages, `content.js` actuator, registry keys for the notebook UI | Planner, wire and fixtures: yes. Live UI: needs INFRA-001 |
+| E1 | System state machine and auto-prime on Primed-readiness; health loop re-primes lost roles | Done: `lifecycle` unit tests, cockpit bus tests |
+| E2 | Provisioning planner (dagi-core), wire messages, `content.js` actuator, registry keys for the notebook UI | Done against fixtures. Live UI: needs INFRA-001 (A10) |
 | E3 | Browser supervisor: Chrome for Testing download and launch, profile ownership, auth probe, native-host keys | Launch logic: yes. Windows plus a live sign-in: needs the PC |
 | E4 | Selector self-heal with replay validation | Yes, with saved DOM fixtures |
 | E5 | `api` compute adapter behind the scheduler | Yes, with a recorded-response mock and a live key optional |

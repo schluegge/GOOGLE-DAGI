@@ -24,6 +24,10 @@ The tabs only think.
 - **Roles by node kind** (code, test, research, review, visual) and a reviewer verdict loop.
 - **Lessons:** an error that was healed once becomes a rule for the next run.
 - **An authenticated loopback hub** (per-session token): web pages cannot inject into the build loop.
+- **Self-booting swarm (E1, E2).** Once Chrome connects, the cockpit checks sign-in, reads the
+  AI Mode page, creates and syncs each role's notebook (verified by reading it back) and primes
+  the tabs. A closed tab is replaced on its own. It only stops for a person when Google shows a
+  captcha or Chrome is signed out, and resumes by itself afterwards.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PROTOCOL.md](docs/PROTOCOL.md) and, for where this is heading (zero-touch operation), [docs/ENDGAME.md](docs/ENDGAME.md).
 
@@ -59,7 +63,9 @@ What happens (idempotent, no admin rights except the one-time Build Tools instal
 6. The extension is deployed with a stable per-machine ID, the native messaging host is registered under `HKCU`, and the cockpit starts.
 
 Then, once only: open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**
-and choose the folder the installer prints.
+and choose the folder the installer prints. Make sure Chrome is signed in to Google. From then on
+the cockpit opens, provisions and primes the AI Mode tabs by itself; its status line shows the
+phase (`calibrating`, `provisioning`, `priming`, `ready`). Ctrl+P re-primes everything by hand.
 
 If anything fails, the error (with the first and last lines of the compiler log) is copied to
 your clipboard and saved to `.factory/last_bootstrap_error.txt`. Paste it back to the agent.

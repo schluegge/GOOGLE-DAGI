@@ -10,6 +10,8 @@
 //! * `selectors` - versioned DOM selector registry pushed to the extension at handshake.
 //! * `lessons`   - error-class lessons distilled from healed nodes (the learning loop).
 //! * `roles`     - DAG node kinds and which tab roles may execute them.
+//! * `lifecycle` - the boot state machine: probe auth, recon, provision, prime, repair.
+//! * `provision` - notebook reconciliation plans and read-back verification.
 
 use base64::Engine as _;
 use schemars::JsonSchema;
@@ -1014,7 +1016,7 @@ pub mod notebooks {
 pub mod selectors {
     use super::*;
 
-    pub const REGISTRY_VERSION: u32 = 1;
+    pub const REGISTRY_VERSION: u32 = 2;
 
     /// Ordered CSS selector candidates per UI concept; the content script tries them in order.
     /// Text matchers are lower-case substrings checked against aria-label/title/innerText.
@@ -1040,7 +1042,31 @@ pub mod selectors {
             "notebookPickerText": ["notebook", "notebooks"],
             "canvasPane": ["[data-canvas-content]", "[aria-label*='Canvas'] pre code", "[aria-label*='Canvas'] [contenteditable='true']"],
             "responseCode": ["[role='region'] pre code", "pre code"],
-            "reconRoots": ["form", "[role='search']", "[role='dialog']", "[role='menu']", "[role='listbox']", "nav", "aside"]
+            "reconRoots": ["form", "[role='search']", "[role='dialog']", "[role='menu']", "[role='listbox']", "nav", "aside"],
+            "notebooksNavText": ["notebooks"],
+            "newNotebookText": ["new notebook", "create notebook", "create a notebook"],
+            "notebookTitleInput": [
+                "[role='dialog'] input[type='text']", "input[aria-label*='name' i]", "input[aria-label*='title' i]",
+                "input[placeholder*='name' i]", "input[placeholder*='title' i]"
+            ],
+            "notebookMoreText": ["more options", "more actions", "more"],
+            "editInstructionsText": ["edit instructions", "instructions"],
+            "instructionsInput": [
+                "[role='dialog'] textarea", "textarea[aria-label*='instruction' i]",
+                "[role='dialog'] [contenteditable='true']"
+            ],
+            "saveText": ["save", "done", "create"],
+            "addSourcesText": ["add sources", "add source"],
+            "sourceItem": ["[data-source-name]", "[data-source-id]", "[aria-label*='sources' i] [role='listitem']"],
+            "removeSourceText": ["remove source", "delete source", "remove", "delete"],
+            "confirmText": ["delete", "remove", "confirm"],
+            "signInLink": [
+                "a[href*='accounts.google.com/ServiceLogin']", "a[href*='accounts.google.com/signin']",
+                "a[aria-label='Sign in']"
+            ],
+            "accountMarker": ["a[href*='accounts.google.com/SignOutOptions']", "[aria-label*='Google Account']"],
+            "humanGateMarkers": ["iframe[src*='recaptcha']", "#captcha-form", "form[action*='/sorry/']"],
+            "humanGateText": ["unusual traffic", "not a robot"]
         })
     }
 
@@ -1048,15 +1074,20 @@ pub mod selectors {
         workspace.join(".factory").join("SELECTORS.json")
     }
 
-    /// Loads `.factory/SELECTORS.json`, writing the defaults the first time. A user-edited file
-    /// wins as long as it parses and carries a `version`.
+    /// Loads `.factory/SELECTORS.json`, writing the defaults the first time. A file at the
+    /// current version (or a newer one, from a self-healed registry) wins as long as it parses;
+    /// a file from an older registry version is replaced by the defaults, since it predates the
+    /// keys this build uses.
     pub fn load_or_init(workspace: &Path) -> Value {
         let p = path(workspace);
         if let Some(v) = fs::read_to_string(&p)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         {
-            if v.get("version").and_then(Value::as_u64).is_some() {
+            if v.get("version")
+                .and_then(Value::as_u64)
+                .is_some_and(|ver| ver >= u64::from(REGISTRY_VERSION))
+            {
                 return v;
             }
         }
@@ -1388,6 +1419,450 @@ pub mod recon {
         )
         .ok()?;
         serde_json::from_value(inv.get("aimode_capabilities")?.clone()).ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// lifecycle: the zero-touch boot state machine (E1)
+// ---------------------------------------------------------------------------
+pub mod lifecycle {
+    use super::roles::NotebookRole;
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// An auth probe that gets no answer is retried after this long.
+    pub const AUTH_TIMEOUT_MS: u64 = 30_000;
+    /// After this many unanswered probes, boot goes on with auth unknown.
+    pub const MAX_AUTH_TIMEOUTS: u32 = 2;
+    /// While signed out or gated, the tab is re-probed this often.
+    pub const REPROBE_MS: u64 = 15_000;
+    pub const RECON_TIMEOUT_MS: u64 = 30_000;
+    /// After this many unanswered recon requests, boot goes on without capabilities.
+    pub const MAX_RECON_TIMEOUTS: u32 = 3;
+    pub const PROVISION_TIMEOUT_MS: u64 = 180_000;
+    pub const PRIME_TIMEOUT_MS: u64 = 90_000;
+    pub const PRIME_BACKOFF_BASE_MS: u64 = 5_000;
+    pub const PRIME_BACKOFF_CAP_MS: u64 = 300_000;
+    /// A role that failed to prime this many times in a row makes the swarm `Degraded`.
+    pub const DEGRADED_AFTER_ATTEMPTS: u32 = 3;
+    /// A notebook whose provisioning failed this many times is skipped for the session.
+    pub const MAX_PROVISION_FAILURES: u32 = 3;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Phase {
+        Offline,
+        HumanGate,
+        AuthRequired,
+        Calibrating,
+        Provisioning,
+        Priming,
+        Degraded,
+        Ready,
+    }
+
+    impl Phase {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Offline => "offline",
+                Self::HumanGate => "human-gate",
+                Self::AuthRequired => "auth-required",
+                Self::Calibrating => "calibrating",
+                Self::Provisioning => "provisioning",
+                Self::Priming => "priming",
+                Self::Degraded => "degraded",
+                Self::Ready => "ready",
+            }
+        }
+
+        /// Whether DAG nodes may be dispatched in this phase.
+        pub fn may_dispatch(self) -> bool {
+            matches!(self, Self::Priming | Self::Degraded | Self::Ready)
+        }
+    }
+
+    /// What the auth probe last reported. `Indeterminate` means the probe ran but found neither
+    /// a sign-in control nor an account marker: boot proceeds, so a stale selector never blocks it.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum Auth {
+        #[default]
+        Unknown,
+        Indeterminate,
+        SignedIn,
+        SignedOut,
+    }
+
+    impl Auth {
+        /// Maps the `signedIn` field of an `AUTH_STATE` report (`true`, `false` or `null`).
+        pub fn from_report(signed_in: Option<bool>) -> Self {
+            match signed_in {
+                Some(true) => Self::SignedIn,
+                Some(false) => Self::SignedOut,
+                None => Self::Indeterminate,
+            }
+        }
+    }
+
+    /// One outstanding or finished request. `open` is true until its answer arrives;
+    /// `attempts` counts consecutive sends that timed out without an answer.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Track {
+        pub sent_ms: u64,
+        pub attempts: u32,
+        pub open: bool,
+    }
+
+    impl Track {
+        /// A new send at `now`, counting on from `prev` if that send timed out unanswered.
+        pub fn start(prev: Option<&Track>, now_ms: u64) -> Self {
+            let attempts = match prev {
+                Some(p) if p.open => p.attempts + 1,
+                _ => 1,
+            };
+            Self {
+                sent_ms: now_ms,
+                attempts,
+                open: true,
+            }
+        }
+
+        /// The answer arrived: the request is closed and the failure streak resets.
+        pub fn answered(&mut self) {
+            self.open = false;
+            self.attempts = 0;
+        }
+
+        pub fn waiting(&self, now_ms: u64, timeout_ms: u64) -> bool {
+            self.open && now_ms < self.sent_ms.saturating_add(timeout_ms)
+        }
+
+        pub fn timed_out(&self, now_ms: u64, timeout_ms: u64) -> bool {
+            self.open && !self.waiting(now_ms, timeout_ms)
+        }
+    }
+
+    /// Delay before re-priming a role whose last `attempts` primes timed out.
+    pub fn prime_backoff_ms(attempts: u32) -> u64 {
+        if attempts == 0 {
+            return 0;
+        }
+        let shift = (attempts - 1).min(16);
+        PRIME_BACKOFF_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(PRIME_BACKOFF_CAP_MS)
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Snapshot {
+        pub now_ms: u64,
+        pub bridge: bool,
+        pub auth: Auth,
+        /// Non-empty when the page shows a captcha or an unusual-traffic interstitial.
+        pub human_gate: String,
+        pub auth_probe: Option<Track>,
+        pub capabilities_known: bool,
+        pub recon: Option<Track>,
+        /// From recon (`notebook_picker_present`): without notebooks, provisioning is skipped.
+        pub notebooks_supported: bool,
+        /// Notebook slugs whose instructions or sources drifted and are still worth syncing.
+        pub needs_sync: Vec<String>,
+        pub provision: Option<(String, Track)>,
+        /// Tab roles of the swarm and whether each is primed.
+        pub pool: Vec<(String, bool)>,
+        pub prime: BTreeMap<String, Track>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Action {
+        ProbeAuth,
+        RequestRecon,
+        Provision(String),
+        Prime(Vec<String>),
+    }
+
+    fn auth_settled(s: &Snapshot) -> Result<(), (Phase, Vec<Action>)> {
+        let probe = s.auth_probe.as_ref();
+        if let Some(t) = probe {
+            if t.waiting(s.now_ms, AUTH_TIMEOUT_MS) {
+                return Err((Phase::Calibrating, Vec::new()));
+            }
+        }
+        let gated = !s.human_gate.is_empty();
+        if gated || s.auth == Auth::SignedOut {
+            let phase = if gated {
+                Phase::HumanGate
+            } else {
+                Phase::AuthRequired
+            };
+            let due = probe.is_none_or(|t| s.now_ms >= t.sent_ms.saturating_add(REPROBE_MS));
+            return Err((
+                phase,
+                if due {
+                    vec![Action::ProbeAuth]
+                } else {
+                    Vec::new()
+                },
+            ));
+        }
+        if s.auth == Auth::Unknown {
+            let gave_up = probe.is_some_and(|t| t.open && t.attempts >= MAX_AUTH_TIMEOUTS);
+            if !gave_up {
+                return Err((Phase::Calibrating, vec![Action::ProbeAuth]));
+            }
+        }
+        Ok(())
+    }
+
+    fn recon_settled(s: &Snapshot) -> Result<(), (Phase, Vec<Action>)> {
+        if s.capabilities_known {
+            return Ok(());
+        }
+        match s.recon.as_ref() {
+            Some(t) if t.waiting(s.now_ms, RECON_TIMEOUT_MS) => {
+                Err((Phase::Calibrating, Vec::new()))
+            }
+            Some(t) if t.open && t.attempts >= MAX_RECON_TIMEOUTS => Ok(()),
+            _ => Err((Phase::Calibrating, vec![Action::RequestRecon])),
+        }
+    }
+
+    /// Decides the system phase and the next actions from one observation. Pure: the cockpit
+    /// runs the actions, records the tracks, and calls this again on the next event or tick.
+    pub fn decide(s: &Snapshot) -> (Phase, Vec<Action>) {
+        if !s.bridge {
+            return (Phase::Offline, Vec::new());
+        }
+        if let Err(out) = auth_settled(s) {
+            return out;
+        }
+        if let Err(out) = recon_settled(s) {
+            return out;
+        }
+        let mut actions = Vec::new();
+        let syncing: BTreeSet<&str> = if s.notebooks_supported {
+            s.needs_sync.iter().map(String::as_str).collect()
+        } else {
+            BTreeSet::new()
+        };
+        let provisioning = match s.provision.as_ref() {
+            Some((_, t)) if t.waiting(s.now_ms, PROVISION_TIMEOUT_MS) => true,
+            _ => match s
+                .needs_sync
+                .iter()
+                .find(|slug| syncing.contains(slug.as_str()))
+            {
+                Some(slug) => {
+                    actions.push(Action::Provision(slug.clone()));
+                    true
+                }
+                None => false,
+            },
+        };
+        let mut to_prime = Vec::new();
+        let mut struggling = false;
+        for (role, primed) in &s.pool {
+            if *primed {
+                continue;
+            }
+            if syncing.contains(NotebookRole::for_tab_role(role).slug()) {
+                continue;
+            }
+            match s.prime.get(role) {
+                // In flight or backing off: the retry time lies past the timeout, so one check
+                // covers both. A role on its third failed attempt counts as struggling throughout.
+                Some(t) if t.open => {
+                    struggling |= t.attempts >= DEGRADED_AFTER_ATTEMPTS;
+                    let retry_at = t
+                        .sent_ms
+                        .saturating_add(PRIME_TIMEOUT_MS)
+                        .saturating_add(prime_backoff_ms(t.attempts));
+                    if s.now_ms >= retry_at {
+                        to_prime.push(role.clone());
+                    }
+                }
+                _ => to_prime.push(role.clone()),
+            }
+        }
+        if !to_prime.is_empty() {
+            actions.push(Action::Prime(to_prime));
+        }
+        let primed = s.pool.iter().filter(|(_, p)| *p).count();
+        let phase = if provisioning {
+            Phase::Provisioning
+        } else if primed == s.pool.len() {
+            Phase::Ready
+        } else if primed > 0 && struggling {
+            Phase::Degraded
+        } else {
+            Phase::Priming
+        };
+        (phase, actions)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// provision: notebook reconciliation plan and read-back check (E2)
+// ---------------------------------------------------------------------------
+pub mod provision {
+    use super::notebooks::NotebookEntry;
+    use super::roles::NotebookRole;
+    use super::*;
+
+    /// Notebook slugs the given tab roles use, in first-use order, without repeats.
+    pub fn needed_slugs<'a>(tab_roles: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in tab_roles {
+            let slug = NotebookRole::for_tab_role(r).slug().to_string();
+            if !out.contains(&slug) {
+                out.push(slug);
+            }
+        }
+        out
+    }
+
+    /// What one provisioning run changes in an AI Mode notebook.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+    pub struct NotebookPlan {
+        pub role: String,
+        pub notebook_name: String,
+        pub set_instructions: bool,
+        /// Local sources to upload (new or changed).
+        pub add: Vec<String>,
+        /// Sources to delete first: changed ones (replaced by the upload) and ones gone locally.
+        pub remove: Vec<String>,
+    }
+
+    impl NotebookPlan {
+        pub fn is_empty(&self) -> bool {
+            !self.set_instructions && self.add.is_empty() && self.remove.is_empty()
+        }
+    }
+
+    pub fn plan(role: &str, entry: &NotebookEntry) -> NotebookPlan {
+        let synced: BTreeMap<&str, &str> = entry
+            .synced_sources
+            .iter()
+            .map(|s| (s.name.as_str(), s.sha256.as_str()))
+            .collect();
+        let mut add = Vec::new();
+        let mut remove = Vec::new();
+        for s in &entry.sources {
+            match synced.get(s.name.as_str()) {
+                Some(sha) if *sha == s.sha256 => {}
+                Some(_) => {
+                    remove.push(s.name.clone());
+                    add.push(s.name.clone());
+                }
+                None => add.push(s.name.clone()),
+            }
+        }
+        for s in &entry.synced_sources {
+            if !entry.sources.iter().any(|l| l.name == s.name) {
+                remove.push(s.name.clone());
+            }
+        }
+        remove.sort();
+        add.sort();
+        NotebookPlan {
+            role: role.to_string(),
+            notebook_name: entry.notebook_name.clone(),
+            set_instructions: entry.instructions_sha256 != entry.synced_instructions_sha256,
+            add,
+            remove,
+        }
+    }
+
+    /// The `PROVISION_NOTEBOOK` frame. Source files travel ahead of it as `ATTACH_*` frames
+    /// with `forMsgId == msg_id`; `remove` names sources to delete before uploading.
+    pub fn request_frame(msg_id: &str, plan: &NotebookPlan, instructions: &str) -> Value {
+        json!({
+            "type": "PROVISION_NOTEBOOK",
+            "msgId": msg_id,
+            "role": plan.role,
+            "notebook": plan.notebook_name,
+            "setInstructions": plan.set_instructions,
+            "instructions": instructions,
+            "removeSources": plan.remove,
+        })
+    }
+
+    /// The `content` of a `NOTEBOOK_PROVISIONED` reply.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    pub struct ProvisionReport {
+        pub ok: bool,
+        pub step: String,
+        pub created: bool,
+        pub instructions_sha: String,
+        pub sources: Vec<String>,
+        pub error: String,
+    }
+
+    /// The text the page is expected to hold: line endings unified, trailing whitespace dropped
+    /// (editors commonly trim it). The content script hashes its read-back the same way.
+    pub fn normalized_instructions(text: &str) -> String {
+        text.replace("\r\n", "\n").trim_end().to_string()
+    }
+
+    fn stem(name: &str) -> &str {
+        name.rsplit_once('.').map_or(name, |(s, _)| s)
+    }
+
+    /// A source listed in the notebook UI matches a local name exactly (ignoring case) or by
+    /// its name without the last extension, which some UIs hide.
+    pub fn source_matches(local: &str, seen: &str) -> bool {
+        let seen = seen.trim();
+        local.eq_ignore_ascii_case(seen) || stem(local).eq_ignore_ascii_case(seen)
+    }
+
+    /// Accepts a report only if the page now holds exactly what the manifest describes:
+    /// the instructions hash, every local source, and none of the removed ones.
+    pub fn verify(
+        entry: &NotebookEntry,
+        plan: &NotebookPlan,
+        instructions: &str,
+        report: &ProvisionReport,
+    ) -> Result<(), String> {
+        if !report.ok {
+            let step = if report.step.is_empty() {
+                "unknown"
+            } else {
+                report.step.as_str()
+            };
+            return Err(format!("step `{step}` failed: {}", report.error));
+        }
+        if sha256_hex(instructions.as_bytes()) != entry.instructions_sha256 {
+            return Err("local INSTRUCTIONS.md changed during provisioning".into());
+        }
+        let expected = sha256_hex(normalized_instructions(instructions).as_bytes());
+        if report.instructions_sha != expected {
+            return Err("instructions read back from the page do not match".into());
+        }
+        let missing: Vec<&str> = entry
+            .sources
+            .iter()
+            .map(|s| s.name.as_str())
+            .filter(|n| !report.sources.iter().any(|seen| source_matches(n, seen)))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "sources missing after upload: {}",
+                missing.join(", ")
+            ));
+        }
+        let stale: Vec<&str> = plan
+            .remove
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !entry.sources.iter().any(|s| s.name == *n))
+            .filter(|n| report.sources.iter().any(|seen| source_matches(n, seen)))
+            .collect();
+        if !stale.is_empty() {
+            return Err(format!(
+                "removed sources still listed: {}",
+                stale.join(", ")
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1973,5 +2448,549 @@ mod hardening_tests {
             .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1], json!({ "event": "UNIT", "data": { "n": 2 } }));
+    }
+}
+
+/// E1 (lifecycle) and E2 (provisioning) behaviour, pinned branch by branch.
+#[cfg(test)]
+mod lifecycle_provision_tests {
+    use super::lifecycle::*;
+    use super::notebooks::*;
+    use super::provision::*;
+    use super::*;
+
+    fn pool(entries: &[(&str, bool)]) -> Vec<(String, bool)> {
+        entries.iter().map(|(r, p)| (r.to_string(), *p)).collect()
+    }
+
+    /// Bridge up, signed in, recon done, notebooks supported and synced, nothing primed.
+    fn booted(now_ms: u64) -> Snapshot {
+        Snapshot {
+            now_ms,
+            bridge: true,
+            auth: Auth::SignedIn,
+            capabilities_known: true,
+            notebooks_supported: true,
+            pool: pool(&[("architect", false), ("worker-1", false)]),
+            ..Default::default()
+        }
+    }
+
+    fn open_track(sent_ms: u64, attempts: u32) -> Track {
+        Track {
+            sent_ms,
+            attempts,
+            open: true,
+        }
+    }
+
+    #[test]
+    fn phase_names_and_dispatch_permission() {
+        let all = [
+            (Phase::Offline, "offline", false),
+            (Phase::HumanGate, "human-gate", false),
+            (Phase::AuthRequired, "auth-required", false),
+            (Phase::Calibrating, "calibrating", false),
+            (Phase::Provisioning, "provisioning", false),
+            (Phase::Priming, "priming", true),
+            (Phase::Degraded, "degraded", true),
+            (Phase::Ready, "ready", true),
+        ];
+        for (p, name, dispatch) in all {
+            assert_eq!(p.as_str(), name);
+            assert_eq!(p.may_dispatch(), dispatch, "{name}");
+        }
+        assert_eq!(Auth::from_report(Some(true)), Auth::SignedIn);
+        assert_eq!(Auth::from_report(Some(false)), Auth::SignedOut);
+        assert_eq!(Auth::from_report(None), Auth::Indeterminate);
+        assert_eq!(Auth::default(), Auth::Unknown);
+    }
+
+    #[test]
+    fn tracks_count_timeouts_and_reset_on_answer() {
+        let first = Track::start(None, 100);
+        assert_eq!((first.sent_ms, first.attempts, first.open), (100, 1, true));
+        let second = Track::start(Some(&first), 200);
+        assert_eq!((second.sent_ms, second.attempts), (200, 2));
+        let mut done = second;
+        done.answered();
+        assert_eq!((done.open, done.attempts, done.sent_ms), (false, 0, 200));
+        assert_eq!(Track::start(Some(&done), 300).attempts, 1);
+        // A closed track starts a fresh streak whatever it counted before.
+        let closed = Track {
+            sent_ms: 0,
+            attempts: 3,
+            open: false,
+        };
+        assert_eq!(Track::start(Some(&closed), 1).attempts, 1);
+        assert!(first.waiting(100, 10) && first.waiting(109, 10));
+        assert!(!first.waiting(110, 10) && first.timed_out(110, 10));
+        assert!(!first.timed_out(109, 10));
+        assert!(!done.waiting(0, 10_000) && !done.timed_out(10_000_000, 1));
+    }
+
+    #[test]
+    fn prime_backoff_doubles_and_caps() {
+        assert_eq!(prime_backoff_ms(0), 0);
+        assert_eq!(prime_backoff_ms(1), PRIME_BACKOFF_BASE_MS);
+        assert_eq!(prime_backoff_ms(2), 2 * PRIME_BACKOFF_BASE_MS);
+        assert_eq!(prime_backoff_ms(3), 4 * PRIME_BACKOFF_BASE_MS);
+        assert_eq!(prime_backoff_ms(7), PRIME_BACKOFF_CAP_MS);
+        assert_eq!(prime_backoff_ms(u32::MAX), PRIME_BACKOFF_CAP_MS);
+    }
+
+    #[test]
+    fn offline_until_the_bridge_connects() {
+        let s = Snapshot {
+            bridge: false,
+            ..booted(0)
+        };
+        assert_eq!(decide(&s), (Phase::Offline, vec![]));
+    }
+
+    #[test]
+    fn auth_is_probed_first_and_waits_for_the_answer() {
+        let mut s = Snapshot {
+            auth: Auth::Unknown,
+            capabilities_known: false,
+            ..booted(1_000)
+        };
+        assert_eq!(decide(&s), (Phase::Calibrating, vec![Action::ProbeAuth]));
+        s.auth_probe = Some(open_track(1_000, 1));
+        assert_eq!(decide(&s), (Phase::Calibrating, vec![]));
+        s.now_ms = 1_000 + AUTH_TIMEOUT_MS;
+        assert_eq!(decide(&s), (Phase::Calibrating, vec![Action::ProbeAuth]));
+        // After MAX_AUTH_TIMEOUTS unanswered probes, boot goes on with auth unknown.
+        s.auth_probe = Some(open_track(1_000, MAX_AUTH_TIMEOUTS));
+        assert_eq!(decide(&s), (Phase::Calibrating, vec![Action::RequestRecon]));
+        s.auth_probe = Some(open_track(1_000, MAX_AUTH_TIMEOUTS - 1));
+        assert_eq!(decide(&s).1, vec![Action::ProbeAuth]);
+    }
+
+    #[test]
+    fn indeterminate_auth_proceeds() {
+        let s = Snapshot {
+            auth: Auth::Indeterminate,
+            ..booted(0)
+        };
+        assert_eq!(
+            decide(&s),
+            (
+                Phase::Priming,
+                vec![Action::Prime(vec!["architect".into(), "worker-1".into()])]
+            )
+        );
+    }
+
+    #[test]
+    fn signed_out_blocks_and_reprobes_on_a_slow_cadence() {
+        let mut s = Snapshot {
+            auth: Auth::SignedOut,
+            ..booted(50_000)
+        };
+        assert_eq!(decide(&s), (Phase::AuthRequired, vec![Action::ProbeAuth]));
+        let mut t = open_track(50_000, 1);
+        t.answered();
+        s.auth_probe = Some(t);
+        assert_eq!(decide(&s), (Phase::AuthRequired, vec![]));
+        s.now_ms = 50_000 + REPROBE_MS - 1;
+        assert_eq!(decide(&s), (Phase::AuthRequired, vec![]));
+        s.now_ms = 50_000 + REPROBE_MS;
+        assert_eq!(decide(&s), (Phase::AuthRequired, vec![Action::ProbeAuth]));
+    }
+
+    #[test]
+    fn a_human_gate_outranks_auth_and_stops_everything_else() {
+        let mut s = Snapshot {
+            human_gate: "unusual traffic".into(),
+            ..booted(0)
+        };
+        assert_eq!(decide(&s), (Phase::HumanGate, vec![Action::ProbeAuth]));
+        s.auth = Auth::SignedOut;
+        assert_eq!(decide(&s).0, Phase::HumanGate);
+        s.auth_probe = Some(open_track(0, 1));
+        assert_eq!(decide(&s), (Phase::Calibrating, vec![]));
+    }
+
+    #[test]
+    fn recon_runs_once_with_timeouts_and_a_give_up() {
+        let mut s = Snapshot {
+            capabilities_known: false,
+            ..booted(10)
+        };
+        assert_eq!(decide(&s), (Phase::Calibrating, vec![Action::RequestRecon]));
+        s.recon = Some(open_track(10, 1));
+        assert_eq!(decide(&s), (Phase::Calibrating, vec![]));
+        s.now_ms = 10 + RECON_TIMEOUT_MS;
+        assert_eq!(decide(&s), (Phase::Calibrating, vec![Action::RequestRecon]));
+        s.recon = Some(open_track(10, MAX_RECON_TIMEOUTS - 1));
+        assert_eq!(decide(&s).1, vec![Action::RequestRecon]);
+        s.recon = Some(open_track(10, MAX_RECON_TIMEOUTS));
+        assert_eq!(decide(&s).0, Phase::Priming);
+        // An answered recon with no capabilities (unparseable dump) asks again.
+        let mut answered = open_track(10, 1);
+        answered.answered();
+        s.recon = Some(answered);
+        assert_eq!(decide(&s).1, vec![Action::RequestRecon]);
+    }
+
+    #[test]
+    fn provisioning_runs_one_notebook_at_a_time_and_holds_its_roles() {
+        let mut s = Snapshot {
+            needs_sync: vec!["worker".into(), "architect".into()],
+            ..booted(0)
+        };
+        assert_eq!(
+            decide(&s),
+            (
+                Phase::Provisioning,
+                vec![Action::Provision("worker".into())]
+            )
+        );
+        s.provision = Some(("worker".into(), open_track(0, 1)));
+        assert_eq!(decide(&s), (Phase::Provisioning, vec![]));
+        // The worker notebook synced: its tab primes while the architect notebook syncs.
+        s.needs_sync = vec!["architect".into()];
+        s.provision = Some(("architect".into(), open_track(0, 1)));
+        assert_eq!(
+            decide(&s),
+            (
+                Phase::Provisioning,
+                vec![Action::Prime(vec!["worker-1".into()])]
+            )
+        );
+        // A provision that timed out is issued again.
+        s.now_ms = PROVISION_TIMEOUT_MS;
+        assert_eq!(
+            decide(&s).1,
+            vec![
+                Action::Provision("architect".into()),
+                Action::Prime(vec!["worker-1".into()])
+            ]
+        );
+    }
+
+    #[test]
+    fn without_notebook_support_provisioning_is_skipped() {
+        let s = Snapshot {
+            notebooks_supported: false,
+            needs_sync: vec!["architect".into(), "worker".into()],
+            ..booted(0)
+        };
+        assert_eq!(
+            decide(&s),
+            (
+                Phase::Priming,
+                vec![Action::Prime(vec!["architect".into(), "worker-1".into()])]
+            )
+        );
+    }
+
+    #[test]
+    fn priming_targets_only_missing_roles_and_backs_off() {
+        let mut s = Snapshot {
+            pool: pool(&[("architect", true), ("worker-1", false), ("worker-2", true)]),
+            ..booted(0)
+        };
+        assert_eq!(
+            decide(&s),
+            (Phase::Priming, vec![Action::Prime(vec!["worker-1".into()])])
+        );
+        s.prime.insert("worker-1".into(), open_track(0, 1));
+        assert_eq!(decide(&s), (Phase::Priming, vec![]));
+        let retry = PRIME_TIMEOUT_MS + prime_backoff_ms(1);
+        s.now_ms = retry - 1;
+        assert_eq!(decide(&s), (Phase::Priming, vec![]));
+        s.now_ms = retry;
+        assert_eq!(decide(&s).1, vec![Action::Prime(vec!["worker-1".into()])]);
+        // A closed track (primed earlier, tab lost since) re-primes at once.
+        let mut closed = open_track(0, 1);
+        closed.answered();
+        s.prime.insert("worker-1".into(), closed);
+        s.now_ms = 1;
+        assert_eq!(decide(&s).1, vec![Action::Prime(vec!["worker-1".into()])]);
+    }
+
+    #[test]
+    fn repeated_prime_failures_degrade_but_keep_retrying() {
+        let mut s = Snapshot {
+            pool: pool(&[("architect", true), ("worker-1", false)]),
+            ..booted(0)
+        };
+        s.prime
+            .insert("worker-1".into(), open_track(0, DEGRADED_AFTER_ATTEMPTS));
+        s.now_ms = PRIME_TIMEOUT_MS;
+        assert_eq!(decide(&s), (Phase::Degraded, vec![]));
+        s.now_ms = PRIME_TIMEOUT_MS + prime_backoff_ms(DEGRADED_AFTER_ATTEMPTS);
+        assert_eq!(
+            decide(&s),
+            (
+                Phase::Degraded,
+                vec![Action::Prime(vec!["worker-1".into()])]
+            )
+        );
+        s.prime.insert(
+            "worker-1".into(),
+            open_track(0, DEGRADED_AFTER_ATTEMPTS - 1),
+        );
+        s.now_ms = PRIME_TIMEOUT_MS;
+        assert_eq!(decide(&s).0, Phase::Priming);
+        // Still degraded while the next attempt is in flight.
+        s.prime
+            .insert("worker-1".into(), open_track(0, DEGRADED_AFTER_ATTEMPTS));
+        s.now_ms = 1;
+        assert_eq!(decide(&s), (Phase::Degraded, vec![]));
+        // Nothing primed at all is never "degraded": it is still priming.
+        s.pool = pool(&[("architect", false), ("worker-1", false)]);
+        s.prime
+            .insert("worker-1".into(), open_track(0, DEGRADED_AFTER_ATTEMPTS));
+        s.prime.insert("architect".into(), open_track(0, 1));
+        s.now_ms = 1;
+        assert_eq!(decide(&s), (Phase::Priming, vec![]));
+    }
+
+    #[test]
+    fn everything_primed_is_ready() {
+        let s = Snapshot {
+            pool: pool(&[("architect", true), ("worker-1", true)]),
+            ..booted(0)
+        };
+        assert_eq!(decide(&s), (Phase::Ready, vec![]));
+    }
+
+    fn entry() -> NotebookEntry {
+        let instructions = "Be exact.\n";
+        NotebookEntry {
+            notebook_name: "DF demo - worker".into(),
+            instructions_version: 1,
+            instructions_sha256: sha256_hex(instructions.as_bytes()),
+            sources: vec![
+                SourceEntry {
+                    name: "VISION.md".into(),
+                    sha256: "v2".into(),
+                },
+                SourceEntry {
+                    name: "LESSONS.md".into(),
+                    sha256: "l1".into(),
+                },
+                SourceEntry {
+                    name: "REUSE_LEDGER.json.md".into(),
+                    sha256: "r1".into(),
+                },
+            ],
+            synced_instructions_sha256: String::new(),
+            synced_sources: vec![
+                SourceEntry {
+                    name: "VISION.md".into(),
+                    sha256: "v1".into(),
+                },
+                SourceEntry {
+                    name: "LESSONS.md".into(),
+                    sha256: "l1".into(),
+                },
+                SourceEntry {
+                    name: "OLD.md".into(),
+                    sha256: "o1".into(),
+                },
+            ],
+            last_synced: String::new(),
+        }
+    }
+
+    #[test]
+    fn needed_slugs_follow_the_tab_roles() {
+        assert_eq!(
+            needed_slugs([
+                "architect",
+                "worker-1",
+                "worker-2",
+                "reviewer-1",
+                "architect"
+            ]),
+            vec!["architect", "worker", "reviewer"]
+        );
+        assert!(needed_slugs(Vec::<&str>::new()).is_empty());
+    }
+
+    #[test]
+    fn plan_replaces_changed_adds_new_and_removes_gone() {
+        let p = plan("worker", &entry());
+        assert_eq!(p.role, "worker");
+        assert_eq!(p.notebook_name, "DF demo - worker");
+        assert!(p.set_instructions);
+        assert_eq!(p.add, vec!["REUSE_LEDGER.json.md", "VISION.md"]);
+        assert_eq!(p.remove, vec!["OLD.md", "VISION.md"]);
+        assert!(!p.is_empty());
+
+        let mut synced = entry();
+        synced.synced_instructions_sha256 = synced.instructions_sha256.clone();
+        synced.synced_sources = synced.sources.clone();
+        let none = plan("worker", &synced);
+        assert!(!none.set_instructions && none.add.is_empty() && none.remove.is_empty());
+        assert!(none.is_empty());
+        for only in [
+            NotebookPlan {
+                set_instructions: true,
+                ..none.clone()
+            },
+            NotebookPlan {
+                add: vec!["a".into()],
+                ..none.clone()
+            },
+            NotebookPlan {
+                remove: vec!["a".into()],
+                ..none.clone()
+            },
+        ] {
+            assert!(!only.is_empty());
+        }
+    }
+
+    #[test]
+    fn request_frame_carries_the_plan() {
+        let p = plan("worker", &entry());
+        let f = request_frame("prov-1", &p, "Be exact.\n");
+        assert_eq!(f["type"], "PROVISION_NOTEBOOK");
+        assert_eq!(f["msgId"], "prov-1");
+        assert_eq!(f["role"], "worker");
+        assert_eq!(f["notebook"], "DF demo - worker");
+        assert_eq!(f["setInstructions"], true);
+        assert_eq!(f["instructions"], "Be exact.\n");
+        assert_eq!(f["removeSources"], json!(["OLD.md", "VISION.md"]));
+    }
+
+    #[test]
+    fn source_names_match_exactly_or_without_the_extension() {
+        assert!(source_matches("VISION.md", "VISION.md"));
+        assert!(source_matches("VISION.md", " vision.md "));
+        assert!(source_matches("VISION.md", "VISION"));
+        assert!(source_matches("REUSE_LEDGER.json.md", "REUSE_LEDGER.json"));
+        assert!(source_matches("README", "readme"));
+        assert!(!source_matches("VISION.md", "VISION.txt"));
+        assert!(!source_matches("VISION.md", "LESSONS.md"));
+        assert_eq!(normalized_instructions("a\r\nb\n\n  "), "a\nb");
+    }
+
+    fn good_report() -> ProvisionReport {
+        serde_json::from_value(json!({
+            "ok": true,
+            "step": "done",
+            "created": true,
+            "instructionsSha": sha256_hex(b"Be exact."),
+            "sources": ["VISION", "LESSONS.md", "REUSE_LEDGER.json.md"],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn verify_accepts_only_an_exact_read_back() {
+        let e = entry();
+        let p = plan("worker", &e);
+        let text = "Be exact.\n";
+        let r = good_report();
+        assert!(r.created && r.error.is_empty());
+        assert_eq!(verify(&e, &p, text, &r), Ok(()));
+
+        let failed = ProvisionReport {
+            ok: false,
+            step: "edit-instructions".into(),
+            error: "no editor".into(),
+            ..r.clone()
+        };
+        assert_eq!(
+            verify(&e, &p, text, &failed),
+            Err("step `edit-instructions` failed: no editor".into())
+        );
+        let anon = ProvisionReport {
+            ok: false,
+            step: String::new(),
+            error: "boom".into(),
+            ..r.clone()
+        };
+        assert_eq!(
+            verify(&e, &p, text, &anon),
+            Err("step `unknown` failed: boom".into())
+        );
+        assert_eq!(
+            verify(&e, &p, "Be vague.\n", &r),
+            Err("local INSTRUCTIONS.md changed during provisioning".into())
+        );
+        let wrong_sha = ProvisionReport {
+            instructions_sha: sha256_hex(b"Be exact.\n"),
+            ..r.clone()
+        };
+        assert_eq!(
+            verify(&e, &p, text, &wrong_sha),
+            Err("instructions read back from the page do not match".into())
+        );
+        let missing = ProvisionReport {
+            sources: vec!["VISION.md".into()],
+            ..r.clone()
+        };
+        assert_eq!(
+            verify(&e, &p, text, &missing),
+            Err("sources missing after upload: LESSONS.md, REUSE_LEDGER.json.md".into())
+        );
+        let stale = ProvisionReport {
+            sources: vec![
+                "VISION.md".into(),
+                "LESSONS.md".into(),
+                "REUSE_LEDGER.json.md".into(),
+                "old".into(),
+            ],
+            ..r.clone()
+        };
+        assert_eq!(
+            verify(&e, &p, text, &stale),
+            Err("removed sources still listed: OLD.md".into())
+        );
+    }
+
+    #[test]
+    fn registry_v2_carries_the_notebook_and_auth_keys() {
+        let reg = selectors::default_registry();
+        assert_eq!(reg["version"], 2);
+        for key in [
+            "notebooksNavText",
+            "newNotebookText",
+            "notebookTitleInput",
+            "notebookMoreText",
+            "editInstructionsText",
+            "instructionsInput",
+            "saveText",
+            "addSourcesText",
+            "sourceItem",
+            "removeSourceText",
+            "confirmText",
+            "signInLink",
+            "accountMarker",
+            "humanGateMarkers",
+            "humanGateText",
+        ] {
+            assert!(
+                reg[key].as_array().is_some_and(|a| !a.is_empty()),
+                "{key} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_registry_file_is_upgraded_and_a_current_one_kept() {
+        let ws = std::env::temp_dir().join(format!("dagi-registry-up-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".factory")).unwrap();
+        let p = selectors::path(&ws);
+        fs::write(&p, r#"{"version":1,"promptInput":["textarea.old"]}"#).unwrap();
+        let reg = selectors::load_or_init(&ws);
+        assert_eq!(reg, selectors::default_registry());
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(on_disk, selectors::default_registry());
+        for ver in [2, 9] {
+            let custom = json!({ "version": ver, "promptInput": ["textarea.mine"] });
+            fs::write(&p, custom.to_string()).unwrap();
+            assert_eq!(selectors::load_or_init(&ws), custom);
+        }
+        fs::write(&p, r#"{"promptInput":["x"]}"#).unwrap();
+        assert_eq!(selectors::load_or_init(&ws), selectors::default_registry());
     }
 }

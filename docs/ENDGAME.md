@@ -142,7 +142,7 @@ the person at the desk.
 | E3 | Browser supervisor: Chrome for Testing download and launch, profile ownership, auth probe, native-host keys | Launch logic: yes. Windows plus a live sign-in: needs the PC |
 | E4 | Selector self-heal with replay validation | Yes, with saved DOM fixtures |
 | E5 | `api` compute adapter behind the scheduler | Done: `compute` and `dagi-api` unit tests, cockpit `api_route` tests, `api-adapter.test.mjs` against recorded-response mocks. Live key: optional (A12). Configuration: `docs/COMPUTE.md` |
-| E6 | Work intake from `ROADMAP.json` and `agent-ready` issues | Yes |
+| E6 | Work intake from `ROADMAP.json`, `agent-ready` issues and supervisor findings | Done: `intake` and `github` unit tests, cockpit `intake_route` tests against a recorded-response GitHub server. Configuration: `docs/INTAKE.md` |
 | E7 to E11 | Canvas adapter, cockpit MCP server, optional supervisor loop, runtime observability, cost router | See `SUPERVISED_FACTORY.md` |
 
 The step after zero-touch, a closed loop with an optional Claude or ChatGPT supervisor, is in

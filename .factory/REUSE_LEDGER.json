@@ -76,7 +76,7 @@
         "rustls"
       ],
       "default_features": false,
-      "reason": "E5: OpenAI-compatible Chat Completions transport; already in the graph through anthropic and jsonschema",
+      "reason": "E5: OpenAI-compatible Chat Completions transport; already in the graph through anthropic and jsonschema; E6: GitHub REST issue fetch (dagi_api::github)",
       "verified": "Cargo.lock resolution 2026-12-20; redirects disabled so a bearer key never follows a redirect"
     }
   },
@@ -128,7 +128,13 @@
   ],
   "removed": {
     "chrono": "RUSTSEC-2026-0543 unmaintained; replaced by jiff",
-    "dtolnay/rust-toolchain": "CI uses `rustup toolchain install`, which honours rust-toolchain.toml"
+    "dtolnay/rust-toolchain": "CI uses `rustup toolchain install`, which honours rust-toolchain.toml",
+    "octocrab": {
+      "version": "0.55.6",
+      "license": "MIT OR Apache-2.0",
+      "reason": "Considered for E6 intake and not adopted: intake needs one paginated GET, and the reqwest client already in the graph does it with no new crates in Cargo.lock. The gh CLI was also rejected because the Windows PC may not have it installed or signed in.",
+      "decided": "2026-12-20"
+    }
   },
   "toolchain": {
     "rustc": "1.100.1",
@@ -143,6 +149,16 @@
         "https://docs.ollama.com/api/openai-compatibility",
         "https://docs.vllm.ai/en/v0.25.0/api/vllm/entrypoints/openai/chat_completion/protocol/"
       ]
+    },
+    "github-list-repository-issues": {
+      "shape": "GET {api_base}/repos/{owner}/{repo}/issues?labels=agent-ready&state=open&sort=created&direction=asc&per_page=100&page=N; headers Accept: application/vnd.github+json, X-GitHub-Api-Version, User-Agent, optional Authorization: Bearer; reply is a JSON array of issues, pull requests included (they carry a pull_request key)",
+      "api_version": "2026-03-10",
+      "note": "per_page max 100; public repositories can be read without a token (low rate limit), private ones need a token with Issues read",
+      "used_by": "dagi_api::github::fetch_ready_issues, dagi_core::intake::issue_items",
+      "sources": [
+        "https://docs.github.com/en/rest/issues/issues"
+      ],
+      "verified": "GitHub REST docs read 2026-12-20; exercised against a local recorded-response server only"
     }
   },
   "planned": {
@@ -154,12 +170,6 @@
         "msrv": "1.88",
         "source": "https://github.com/modelcontextprotocol/rust-sdk",
         "for": "E8 cockpit MCP server"
-      },
-      "octocrab": {
-        "version": "0.55.6",
-        "license": "MIT OR Apache-2.0",
-        "msrv": "1.85.0",
-        "for": "E6 intake (or plain gh api)"
       },
       "xcap": {
         "version": "0.10.2",

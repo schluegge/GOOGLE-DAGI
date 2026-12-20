@@ -1,4 +1,5 @@
 mod api_route;
+mod intake_route;
 
 use dagi_core::{compute::ComputeConfig, hub_auth, swarm_ext};
 use gpui_kit::component::{
@@ -583,6 +584,46 @@ struct SharedBus {
 }
 
 impl SharedBus {
+    /// Queues `raw` for the architect: the typed intent and the intake (E6) share this path.
+    fn queue_architect_intent(&mut self, raw: &str) {
+        self.reconcile();
+        let worker_count = self
+            .workers
+            .values()
+            .filter(|w| w.role != "architect")
+            .count()
+            .max(1);
+        let prompt = compile_architect_prompt(&self.workspace, worker_count, raw);
+        self.dag_intent = raw.to_string();
+        self.dag_graph.clear();
+        self.node_lookup.clear();
+        self.topo_order.clear();
+        let arch_msg_id = clock::now_millis().to_string();
+        let repo_map = build_repo_map_pack(&self.workspace);
+        let arch_compact = packs::compact_architect_prompt(worker_count, raw, "REPO_MAP.md");
+        self.stage_attachments(
+            &arch_msg_id,
+            "architect",
+            &arch_compact,
+            true,
+            vec![("REPO_MAP.md".into(), repo_map)],
+        );
+        self.outbound_queue.push_back(OutboundBridgeMsg {
+            msg_type: "DISPATCH_PROMPT".into(),
+            msg_id: arch_msg_id,
+            role: "architect".into(),
+            node_id: String::new(),
+            prompt,
+            use_canvas: false,
+            worker_count: 0,
+        });
+        self.status = format!("AI Mode Architect decomposing DAG for: {}", raw);
+        self.log(
+            "INFO",
+            format!("Queued intent for Google AI Mode Architect: \"{}\"", raw),
+        );
+    }
+
     fn log(&mut self, level: &str, msg: impl Into<String>) {
         let ts = clock::now_fmt("%H:%M:%S");
         let text = msg.into();
@@ -1975,6 +2016,7 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
                             .all(|n| n.state == DagNodeState::Completed);
                         if all_done {
                             let _ = b.journal.mark_run_completed(&run_id);
+                            b.intake_run_finished(Ok(()));
                             b.status =
                                 "All Google AI Mode Canvas DAG Nodes Completed & Journaled!".into();
                             b.pending_toast =
@@ -2088,6 +2130,7 @@ fn handle_inbound_bridge_message(bus: &Arc<Mutex<SharedBus>>, msg: InboundBridge
                             }
                             b.refresh_dot_export();
                             b.log("ERR", format!("Node [{}] exhausted retries: {}", nid, err));
+                            b.intake_run_finished(Err(&err));
                         }
                     }
                 }
@@ -2511,42 +2554,8 @@ impl CockpitView {
         self.intent_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         let mut b = self.bus.lock().unwrap();
-        b.reconcile();
-        let worker_count = b
-            .workers
-            .values()
-            .filter(|w| w.role != "architect")
-            .count()
-            .max(1);
-        let prompt = compile_architect_prompt(&b.workspace, worker_count, &raw);
-        b.dag_intent = raw.clone();
-        b.dag_graph.clear();
-        b.node_lookup.clear();
-        b.topo_order.clear();
-        let arch_msg_id = clock::now_millis().to_string();
-        let repo_map = build_repo_map_pack(&b.workspace);
-        let arch_compact = packs::compact_architect_prompt(worker_count, &raw, "REPO_MAP.md");
-        b.stage_attachments(
-            &arch_msg_id,
-            "architect",
-            &arch_compact,
-            true,
-            vec![("REPO_MAP.md".into(), repo_map)],
-        );
-        b.outbound_queue.push_back(OutboundBridgeMsg {
-            msg_type: "DISPATCH_PROMPT".into(),
-            msg_id: arch_msg_id,
-            role: "architect".into(),
-            node_id: String::new(),
-            prompt,
-            use_canvas: false,
-            worker_count: 0,
-        });
-        b.status = format!("AI Mode Architect decomposing DAG for: {}", raw);
-        b.log(
-            "INFO",
-            format!("Queued intent for Google AI Mode Architect: \"{}\"", raw),
-        );
+        b.intake_release("typed intent");
+        b.queue_architect_intent(&raw);
         cx.notify();
     }
 }
@@ -2776,6 +2785,17 @@ impl Render for CockpitView {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.dispatch_intent(window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("btn-pull-intake")
+                            .small()
+                            .icon(IconName::Inbox)
+                            .label("Pull next work")
+                            .tooltip("Findings, agent-ready issues and ready roadmap milestones")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                intake_route::pull_next_work(this.bus.clone());
+                                cx.notify();
+                            })),
                     ),
             )
             .child(
@@ -3225,6 +3245,9 @@ fn main() {
     }
 
     initial_bus.restore_from_sqlite_journal();
+    if initial_bus.current_run_id.is_empty() {
+        initial_bus.intake_release("no run survived the restart");
+    }
     let drift = initial_bus.notebooks.drift_summary();
     if drift.is_empty() {
         initial_bus.log("OK", "AI Mode notebooks in sync with .factory/notebooks/");

@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "dagi-api"
-version = "14.0.0"
+version = "14.0.1"
 dependencies = [
  "anthropic",
  "dagi-core",
@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "dagi-cockpit"
-version = "14.0.0"
+version = "14.0.1"
 dependencies = [
  "dagi-api",
  "dagi-core",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "dagi-core"
-version = "14.0.0"
+version = "14.0.1"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -1370,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "dagi-mcp"
-version = "14.0.0"
+version = "14.0.1"
 dependencies = [
  "dagi-core",
  "jiff 1.1.1",

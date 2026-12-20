@@ -3159,6 +3159,18 @@ impl Render for CockpitView {
     }
 }
 
+/// The workspace folder from the first positional argument. On Windows a quoted path that ends in
+/// a backslash (`"C:\ws\"`, as a shortcut or MSI writes `"[DIR]"`) reaches us as `C:\ws"`: the
+/// `\"` escapes the closing quote. A path never contains `"` on Windows, so stray quotes and
+/// surrounding whitespace are trimmed instead of failing later with "invalid filename".
+fn workspace_from_arg(arg: Option<&str>) -> PathBuf {
+    let cleaned = arg
+        .map(|a| a.trim().trim_matches('"').trim())
+        .filter(|a| !a.is_empty())
+        .unwrap_or(".");
+    PathBuf::from(cleaned)
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let is_mcp = raw_args.iter().any(|a| a == "--mcp");
@@ -3189,10 +3201,7 @@ fn main() {
         .filter(|a| !a.starts_with("--") && !a.starts_with("chrome-extension://"))
         .collect();
 
-    let ws = positional
-        .first()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let ws = workspace_from_arg(positional.first().map(String::as_str));
     let shadow_git = positional.get(1).map(|v| v != "no-git").unwrap_or(true);
     let worker_tabs = positional
         .get(2)
@@ -3409,6 +3418,42 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod workspace_arg_tests {
+    use super::*;
+
+    #[test]
+    fn msi_shortcut_argument_with_escaped_closing_quote_is_cleaned() {
+        // What CommandLineToArgvW yields for `"C:\Users\a b\AppData\Local\GOOGLE-DAGI\workspace\"`
+        // (the v14.0.0 shortcut): the trailing backslash escaped the quote. Regression for the
+        // "failed to create log directory ... InvalidFilename" panic on first start.
+        let ws = workspace_from_arg(Some(r#"C:\Users\a b\AppData\Local\GOOGLE-DAGI\workspace""#));
+        assert_eq!(
+            ws,
+            PathBuf::from(r"C:\Users\a b\AppData\Local\GOOGLE-DAGI\workspace")
+        );
+    }
+
+    #[test]
+    fn plain_and_quoted_paths_pass_through() {
+        assert_eq!(
+            workspace_from_arg(Some("/tmp/ws")),
+            PathBuf::from("/tmp/ws")
+        );
+        assert_eq!(
+            workspace_from_arg(Some("  \"/tmp/ws\" ")),
+            PathBuf::from("/tmp/ws")
+        );
+    }
+
+    #[test]
+    fn missing_or_empty_argument_means_current_directory() {
+        assert_eq!(workspace_from_arg(None), PathBuf::from("."));
+        assert_eq!(workspace_from_arg(Some("")), PathBuf::from("."));
+        assert_eq!(workspace_from_arg(Some("\"\"")), PathBuf::from("."));
+    }
 }
 
 #[cfg(test)]

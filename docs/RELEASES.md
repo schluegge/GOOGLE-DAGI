@@ -35,6 +35,8 @@ Actions > Release > Run workflow and keep the tag `dry-run`.
   regenerate instead.
 - `cockpit/wix/main.wxs` is hand-maintained (`allow-dirty = ["msi"]`). Keep `UpgradeCode`
   unchanged forever, or Windows treats a new MSI as a different program.
+- `.github/build-setup.yml` compiles and ICE-validates `main.wxs` against a stand-in exe before the
+  cargo build, so an MSI mistake fails in seconds with WiX's own message (dist only reports an exit code).
 - `.github/actionlint.yaml` ignores two shellcheck style findings (SC2086, SC2129) in the
   generated `release.yml` only.
 

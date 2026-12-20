@@ -9,7 +9,6 @@
     "test:browser": "node --test content.playwright.test.mjs"
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "1.32.3",
     "playwright": "1.66.0"
   }
 }

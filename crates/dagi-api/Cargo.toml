@@ -1,0 +1,23 @@
+[package]
+name = "dagi-api"
+description = "E5 API compute adapter for GOOGLE-DAGI: Anthropic Messages (official SDK) and OpenAI-compatible endpoints behind one blocking port."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+dagi-core = { path = "../dagi-core" }
+anthropic = { version = "0.3", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+tokio = { version = "1.44", features = ["rt", "time"] }
+serde_json.workspace = true
+
+[features]
+# Recorded-response HTTP server for downstream tests.
+mock = []
+
+[lints]
+workspace = true

@@ -75,9 +75,11 @@
     },
     {
       "id": "E5-api-adapter",
-      "status": "planned",
-      "summary": "OpenAI-compatible / Anthropic Messages compute adapter behind the kind-aware scheduler; same packs, gates and lessons as the browser adapter.",
-      "acceptance": []
+      "status": "done",
+      "summary": "API compute adapter: .factory/COMPUTE.json adds API workers (and optionally the architect) on Anthropic Messages (official SDK) or OpenAI-compatible endpoints. Dispatches to them bypass the extension; packs are inlined, the role's notebook becomes the system prompt, heals continue the conversation, and replies go through the same gates, journal and lessons. Verified end to end against recorded-response mock servers; a live key run is optional (A12).",
+      "acceptance": [
+        "api-adapter.feature"
+      ]
     },
     {
       "id": "E6-work-intake",

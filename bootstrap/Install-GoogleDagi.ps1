@@ -249,6 +249,8 @@ function Get-VsWherePath {
 }
 
 function Test-MsvcBuildTools {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Build Tools is the product name; the test suite calls this name.')]
+    param()
     $VsWhere = Get-VsWherePath
     if (-not $VsWhere) { return $false }
     $Install = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -256,6 +258,8 @@ function Test-MsvcBuildTools {
 }
 
 function Initialize-MsvcBuildTools {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseSingularNouns', '', Justification = 'Build Tools is the product name; the test suite calls this name.')]
+    param()
     # Rust's MSVC target links with link.exe and the Windows SDK; rusqlite (bundled SQLite) and
     # tree-sitter compile C. cargo finds Visual Studio through vswhere, so PATH needs no change.
     if (Test-MsvcBuildTools) { return }

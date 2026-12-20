@@ -63,3 +63,10 @@ with the guard that would have caught it.
   `tools/apply-repo-settings.sh` runs with admin rights (INFRA-003).
 - **The agent loop needs a credential** (INFRA-002). Without it, the nightly jobs still file
   issues, but nobody works them.
+
+## F. The 2029 endgame
+
+The failure modes of the supervised factory (F1 to F9: page and terms changes, trusting Canvas too
+early, supervisor lock-in, quotas, lost explainability, supervisor cost, finding loops, prompt
+injection, Canvas output changes) and their planned guards are in
+[`SUPERVISED_FACTORY.md`](SUPERVISED_FACTORY.md) section 6. Move a row here once its guard exists.

@@ -143,3 +143,7 @@ the person at the desk.
 | E4 | Selector self-heal with replay validation | Yes, with saved DOM fixtures |
 | E5 | `api` compute adapter behind the scheduler | Done: `compute` and `dagi-api` unit tests, cockpit `api_route` tests, `api-adapter.test.mjs` against recorded-response mocks. Live key: optional (A12). Configuration: `docs/COMPUTE.md` |
 | E6 | Work intake from `ROADMAP.json` and `agent-ready` issues | Yes |
+| E7 to E11 | Canvas adapter, cockpit MCP server, optional supervisor loop, runtime observability, cost router | See `SUPERVISED_FACTORY.md` |
+
+The step after zero-touch, a closed loop with an optional Claude or ChatGPT supervisor, is in
+[`SUPERVISED_FACTORY.md`](SUPERVISED_FACTORY.md).

@@ -34,7 +34,7 @@
     {
       "id": "M17-visual-qa",
       "status": "planned",
-      "summary": "Screenshot capture (xcap, Apache-2.0) attached as PNG for visual review nodes.",
+      "summary": "Screenshot capture (xcap 0.10.2, Apache-2.0) attached as PNG for visual review nodes.",
       "acceptance": []
     },
     {
@@ -84,9 +84,85 @@
     {
       "id": "E6-work-intake",
       "status": "planned",
-      "summary": "Intents from ROADMAP.json and agent-ready issues instead of typed input.",
+      "summary": "Intents from ROADMAP.json, agent-ready issues and supervisor findings (E9) instead of typed input.",
+      "acceptance": [],
+      "reuse": [
+        "gh api (REST) or octocrab 0.55 (MIT OR Apache-2.0)"
+      ]
+    },
+    {
+      "id": "E7-canvas-adapter",
+      "status": "planned",
+      "depends_on": [
+        "M15-live-calibration"
+      ],
+      "summary": "A 'stack' node kind that switches the tab to Canvas, captures the generated files from the Canvas panel and splits them for the gates. Falls back to a plain AI Mode thread with the inline prompt on any capture failure (A14, A15).",
+      "reuse": [
+        "content.js capture path",
+        "selector registry",
+        "tree-sitter gates"
+      ],
+      "acceptance": []
+    },
+    {
+      "id": "E8-cockpit-mcp-server",
+      "status": "planned",
+      "depends_on": [],
+      "summary": "Stdio MCP server in the cockpit: read tools (dag_status, node_get, journal_tail, lessons_get, telemetry_query, artifact_path) and write tools limited to file_finding, add_sealed_test and propose_instruction. No tool writes product files or touches gates.",
+      "reuse": [
+        "rmcp 3.16.0 (Apache-2.0, MSRV 1.88)"
+      ],
+      "acceptance": []
+    },
+    {
+      "id": "E9-supervisor-loop",
+      "status": "planned",
+      "depends_on": [
+        "E6-work-intake",
+        "E8-cockpit-mcp-server"
+      ],
+      "summary": "Optional supervisor: reference configs for Claude Code (.mcp.json) and Codex (config.toml) wiring the cockpit MCP server and Playwright MCP. Findings flow into intake; sealed tests live under .factory/sealed/ and are excluded from packs and notebook sync.",
+      "reuse": [
+        "@playwright/mcp 0.0.88 (Apache-2.0)",
+        "@openai/codex 0.179.0 (Apache-2.0)",
+        "@openai/agents 0.24.0 (MIT)",
+        "Claude Code"
+      ],
+      "acceptance": []
+    },
+    {
+      "id": "E10-runtime-observability",
+      "status": "planned",
+      "depends_on": [
+        "M17-visual-qa"
+      ],
+      "summary": "Runtime evidence tabs cannot see (crashes, console errors, slow spans, Lighthouse budgets, pixel diffs against the last accepted screenshot) condensed into heal packs and TELEMETRY.jsonl.",
+      "reuse": [
+        "tracing-opentelemetry 0.34.0 (MIT)",
+        "opentelemetry 0.33.1 (Apache-2.0)",
+        "lighthouse 13.9.1 (Apache-2.0)",
+        "pixelmatch 8.0.0 (ISC) or image-compare 0.5.0 (MIT)"
+      ],
+      "acceptance": []
+    },
+    {
+      "id": "E11-cost-router",
+      "status": "planned",
+      "depends_on": [
+        "E5-api-adapter",
+        "M18-instruction-ab"
+      ],
+      "summary": "Route each node by observed first-try pass rate and quota: AI Mode tab first, local OpenAI-compatible tier second, frontier API only after repeated failures, with a per-node spend cap.",
+      "reuse": [
+        "E5 compute adapter",
+        "TELEMETRY.jsonl",
+        "Ollama / llama.cpp OpenAI-compatible endpoints"
+      ],
       "acceptance": []
     }
   ],
-  "endgame": "docs/ENDGAME.md"
+  "endgame": [
+    "docs/ENDGAME.md",
+    "docs/SUPERVISED_FACTORY.md"
+  ]
 }

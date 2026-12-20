@@ -144,5 +144,94 @@
         "https://docs.vllm.ai/en/v0.25.0/api/vllm/entrypoints/openai/chat_completion/protocol/"
       ]
     }
+  },
+  "planned": {
+    "_note": "Candidates for E7 to E11, not yet dependencies. Versions and licences read from the crates.io and npm registry APIs on 2026-12-20. Re-verify when the milestone starts and move the entry to crates/npm.",
+    "crates": {
+      "rmcp": {
+        "version": "3.16.0",
+        "license": "Apache-2.0",
+        "msrv": "1.88",
+        "source": "https://github.com/modelcontextprotocol/rust-sdk",
+        "for": "E8 cockpit MCP server"
+      },
+      "octocrab": {
+        "version": "0.55.6",
+        "license": "MIT OR Apache-2.0",
+        "msrv": "1.85.0",
+        "for": "E6 intake (or plain gh api)"
+      },
+      "xcap": {
+        "version": "0.10.2",
+        "license": "Apache-2.0",
+        "for": "M17 screenshots"
+      },
+      "image-compare": {
+        "version": "0.5.0",
+        "license": "MIT",
+        "for": "E10 visual diff in Rust"
+      },
+      "opentelemetry": {
+        "version": "0.33.1",
+        "license": "Apache-2.0",
+        "msrv": "1.75.0",
+        "for": "E10 spans"
+      },
+      "tracing-opentelemetry": {
+        "version": "0.34.0",
+        "license": "MIT",
+        "msrv": "1.75.0",
+        "for": "E10 spans"
+      }
+    },
+    "npm": {
+      "@playwright/mcp": {
+        "version": "0.0.88",
+        "license": "Apache-2.0",
+        "for": "E9 supervisor UI testing"
+      },
+      "@openai/codex": {
+        "version": "0.179.0",
+        "license": "Apache-2.0",
+        "for": "E9 reference supervisor; 'codex mcp-server' and MCP client config in ~/.codex/config.toml",
+        "source": "https://mintlify.com/openai/codex/cli/mcp-server"
+      },
+      "@openai/agents": {
+        "version": "0.24.0",
+        "license": "MIT",
+        "for": "E9 scripted supervisor"
+      },
+      "@modelcontextprotocol/sdk": {
+        "version": "1.32.3",
+        "license": "MIT",
+        "for": "E9 test client for the E8 server"
+      },
+      "lighthouse": {
+        "version": "13.9.1",
+        "license": "Apache-2.0",
+        "for": "E10 performance budgets"
+      },
+      "pixelmatch": {
+        "version": "8.0.0",
+        "license": "ISC",
+        "for": "E10 visual diff in JS"
+      },
+      "promptfoo": {
+        "version": "0.128.0",
+        "license": "MIT",
+        "for": "M18 offline instruction evals (optional)"
+      }
+    },
+    "platform_facts": [
+      {
+        "fact": "Canvas in AI Mode rolled out to all US users in March 2026; started from the AI Mode prompt-bar menu (Canvas), can build websites and interactive tools, and can be shared from its header",
+        "sources": [
+          "https://support.google.com/websearch/answer/16562967?hl=en",
+          "https://techcrunch.com/2026/03/04/google-search-rolls-out-canvas-in-ai-mode-to-all-us-users/",
+          "https://blog.google/products-and-platforms/products/search/ai-mode-canvas-writing-coding/"
+        ],
+        "used_by": "E7"
+      }
+    ]
   }
 }

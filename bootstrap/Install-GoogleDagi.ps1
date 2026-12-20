@@ -9,8 +9,10 @@
     2. Provisions MSVC Build Tools (winget) and rustup only when missing, reusing an existing rustup;
        installs the compiler pinned in rust-toolchain.toml.
     3. Hash-gated release build of dagi-cockpit (skipped when sources and binary are unchanged).
-    4. Deploys the MV3 extension with a persistent key so its ID never changes between runs.
-    5. Registers the Chrome Native Messaging host under HKCU (no admin rights needed).
+    4. Checks Chrome (144+ needed): the cockpit attaches to your own signed-in Chrome over the
+       DevTools protocol once chrome://inspect/#remote-debugging is switched on (one time).
+    5. Fallback until attach is proven on this PC: deploys the MV3 extension with a persistent key
+       and registers its Native Messaging host under HKCU (no admin rights needed).
     6. Launches the cockpit for the chosen workspace.
     On failure: writes .factory/last_bootstrap_error.txt, copies a compact diagnostic to the clipboard,
     and posts it to http://127.0.0.1:9420/outbox when that local listener is running.
@@ -29,7 +31,9 @@ param(
     [switch]$ForceRebuild,
     [switch]$NoLaunch,
     [string]$RepoRoot = '',
-    [string]$RepoUrl = 'https://github.com/schluegge/GOOGLE-DAGI.git'
+    [string]$RepoUrl = 'https://github.com/schluegge/GOOGLE-DAGI.git',
+    # Chrome user-data folder to attach to (default: the everyday profile root).
+    [string]$ChromeUserDataDir = ''
 )
 
 Set-StrictMode -Version Latest
@@ -37,7 +41,8 @@ $ErrorActionPreference = 'Stop'
 
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $HostName = 'com.googledagi.cockpit'
-$RequiredRepoFiles = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension\manifest.json', 'extension\background.js', 'extension\content.js')
+$RequiredRepoFiles = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'extension\manifest.json', 'extension\background.js', 'extension\content.js', 'extension\cdp_shim.js')
+$MinChromeMajor = 144
 
 function Test-PowerShellAstClean {
     param([Parameter(Mandatory)][string]$FilePath)
@@ -321,12 +326,56 @@ function Initialize-RustToolchain {
     $null = Invoke-NativeChecked -FilePath 'rustup' -Arguments @('toolchain', 'install', $Channel, '--profile', 'minimal', '--no-self-update') -WorkingDirectory $RepoRoot
 }
 
-function Test-ChromeInstalled {
+function Get-ChromeExePath {
     $Bases = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) | Where-Object { $_ }
     foreach ($Base in $Bases) {
-        if (Test-Path -LiteralPath (Join-Path $Base 'Google\Chrome\Application\chrome.exe')) { return $true }
+        $Exe = Join-Path $Base 'Google\Chrome\Application\chrome.exe'
+        if (Test-Path -LiteralPath $Exe) { return $Exe }
     }
-    return $false
+    return ''
+}
+
+function Test-ChromeInstalled {
+    return [bool](Get-ChromeExePath)
+}
+
+function ConvertTo-ChromeMajor {
+    param([AllowNull()][AllowEmptyString()][string]$Version)
+    if ($Version -match '^\s*(\d+)(\.|\s*$)') { return [int]$Matches[1] }
+    return 0
+}
+
+function Get-ChromeMajorVersion {
+    param([AllowEmptyString()][string]$ExePath)
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return 0 }
+    return ConvertTo-ChromeMajor -Version (Get-Item -LiteralPath $ExePath).VersionInfo.ProductVersion
+}
+
+function Get-ChromeAttachAdvice {
+    param([int]$Major, [int]$MinMajor = 144)
+    if ($Major -ge $MinMajor) {
+        return "One-time: open chrome://inspect/#remote-debugging in Chrome, turn on 'Allow remote debugging for this browser instance', then click Allow when Chrome asks. The cockpit opens its own tabs in your signed-in Chrome."
+    }
+    if ($Major -gt 0) {
+        return "Chrome $Major is too old to attach to (needs $MinMajor or newer). Update Chrome, or use the extension fallback below."
+    }
+    return "Chrome was not found or its version could not be read. Install Chrome $MinMajor or newer to attach, or use the extension fallback below."
+}
+
+function Get-CockpitArgumentList {
+    param(
+        [Parameter(Mandatory)][string]$Workspace,
+        [Parameter(Mandatory)][string]$GitMode,
+        [int]$WorkerTabs = 3,
+        [int]$BridgePort = 49222,
+        [AllowEmptyString()][string]$ChromeUserDataDir = ''
+    )
+    $CockpitArgs = @("`"$Workspace`"", $GitMode, "$WorkerTabs", "$BridgePort")
+    if ($ChromeUserDataDir) {
+        # A trailing backslash would escape the closing quote.
+        $CockpitArgs += "`"--chrome-user-data-dir=$($ChromeUserDataDir.TrimEnd('\', '/'))`""
+    }
+    return , $CockpitArgs
 }
 
 function Get-CompositeSha256 {
@@ -473,8 +522,11 @@ try {
 
     # 2. Prerequisites and toolchain (MSVC first: rustup's installer expects it)
     $script:Step = 'check prerequisites'
-    if (-not (Test-ChromeInstalled)) {
-        Write-Warning 'Google Chrome was not found in the usual locations. Install it before loading the extension; the native host is registered for Chrome.'
+    $ChromeMajor = Get-ChromeMajorVersion -ExePath (Get-ChromeExePath)
+    if ($ChromeMajor -eq 0) {
+        Write-Warning "Google Chrome was not found in the usual locations. Install Chrome $MinChromeMajor or newer; the cockpit attaches to it."
+    } elseif ($ChromeMajor -lt $MinChromeMajor) {
+        Write-Warning "Chrome $ChromeMajor is older than $MinChromeMajor, so the cockpit cannot attach to it. Update Chrome, or use the extension fallback."
     }
     if (-not $DisableShadowGit -and -not (Get-Command 'git' -ErrorAction SilentlyContinue)) {
         Write-Warning 'git was not found, so shadow-git checkpoints are off for this run. Install Git for Windows to enable them.'
@@ -492,6 +544,8 @@ try {
         Get-ChildItem -LiteralPath $RepoRoot -File | Where-Object { $_.Name -in @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }
         Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'cockpit') -Recurse -File -Include '*.rs', 'Cargo.toml'
         Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'crates') -Recurse -File -Include '*.rs', 'Cargo.toml'
+        # Embedded into the cockpit for the attach path (include_str!).
+        Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'extension') -File -Include 'content.js', 'cdp_shim.js'
     ) | ForEach-Object { $_.FullName }
     $BuildHash = Get-CompositeSha256 -Paths $HashInputs
     $HashFile = Join-Path $Root '.build_sha256'
@@ -505,9 +559,9 @@ try {
         Write-Host '[2/5] Sources unchanged; reusing existing dagi-cockpit build.' -ForegroundColor Green
     }
 
-    # 4. Extension deployment with a stable ID
+    # 4. Extension deployment with a stable ID (fallback bridge until attach is proven on this PC)
     $script:Step = 'deploy extension'
-    Write-Host '[3/5] Deploying Chrome extension...' -ForegroundColor Cyan
+    Write-Host '[3/5] Deploying the fallback Chrome extension...' -ForegroundColor Cyan
     $Identity = Get-ExtensionIdentity -IdentityFile (Join-Path $Root 'extension_identity.json')
     foreach ($Js in @('background.js', 'content.js')) {
         Copy-Item -LiteralPath (Join-Path $RepoRoot "extension\$Js") -Destination (Join-Path $ExtDir $Js) -Force
@@ -540,11 +594,13 @@ try {
     $script:Step = 'launch cockpit'
     if (-not $NoLaunch) {
         Write-Host '[5/5] Launching cockpit...' -ForegroundColor Cyan
-        Start-Process -FilePath $CockpitExe -ArgumentList @("`"$Workspace`"", $GitMode, "$WorkerTabs", "$BridgePort") -WorkingDirectory $Workspace
+        $CockpitArgs = Get-CockpitArgumentList -Workspace $Workspace -GitMode $GitMode -WorkerTabs $WorkerTabs -BridgePort $BridgePort -ChromeUserDataDir $ChromeUserDataDir
+        Start-Process -FilePath $CockpitExe -ArgumentList $CockpitArgs -WorkingDirectory $Workspace
     }
     Write-Host ''
-    Write-Host "Ready. Extension ID: $($Identity.ExtensionId)" -ForegroundColor Green
-    Write-Host "One-time: chrome://extensions > Developer mode > Load unpacked > $ExtDir" -ForegroundColor Green
+    Write-Host 'Ready.' -ForegroundColor Green
+    Write-Host (Get-ChromeAttachAdvice -Major $ChromeMajor -MinMajor $MinChromeMajor) -ForegroundColor Green
+    Write-Host "Fallback only if attaching is not possible: chrome://extensions > Developer mode > Load unpacked > $ExtDir (extension ID $($Identity.ExtensionId))" -ForegroundColor DarkGray
 } catch {
     $Report = Publish-FailureReport -ErrorRecord $_ -FactoryDir $FactoryDir -CompileLog $CompileLog
     Write-Host $Report -ForegroundColor Red

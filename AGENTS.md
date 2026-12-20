@@ -8,16 +8,17 @@ Read this file completely before changing anything.
 ## 1. What this repository is
 
 GOOGLE-DAGI is a local control plane (the Rust **cockpit**) that drives browser tabs of an AI
-chat surface through a Chrome MV3 **extension** and a native-messaging bridge. The tabs are
+chat surface in the user's own Chrome over the DevTools protocol (E3 attach), with a Chrome MV3
+**extension** and native-messaging bridge kept as a fallback until E3b removes them. The tabs are
 stateless compute. The cockpit owns the truth: the DAG, its SQLite journal, the compiler and AST
 gates, the holdout scenarios and the reviewer verdict.
 
 | Path | What lives there |
 |---|---|
-| `crates/dagi-core/` | Deterministic core: wire framing, attachment store, context/heal packs, notebooks, selector registry, lessons, recon, telemetry. No UI, no I/O beyond `.factory/`. |
+| `crates/dagi-core/` | Deterministic core: wire framing, attachment store, context/heal packs, notebooks, selector registry, lessons, recon, lifecycle, provisioning, compute config, CDP attach pieces (`cdp.rs`), telemetry. No UI, no I/O beyond `.factory/`. |
 | `crates/dagi-api/` | E5 transport: Anthropic Messages (official `anthropic` SDK) and OpenAI-compatible endpoints behind one blocking port; `mock` feature for tests. |
-| `cockpit/` | GPUI desktop app (`dagi-cockpit`): scheduler, SQLite journal, IPC hub on `127.0.0.1`, native-messaging proxy. |
-| `extension/` | MV3 extension: `background.js` (frame reassembly, routing) and `content.js` (DOM automation). |
+| `cockpit/` | GPUI desktop app (`dagi-cockpit`): scheduler, SQLite journal, CDP attach bridge (`cdp_bridge.rs`), IPC hub on `127.0.0.1`, native-messaging proxy. |
+| `extension/` | `content.js` (DOM automation, used by both bridges), `cdp_shim.js` (its `chrome.runtime` under the attach bridge, embedded in the cockpit), and the fallback MV3 `background.js`. |
 | `bootstrap/` | Windows: `Get-GoogleDagi.ps1` (git + clone/update, then installs) and `Install-GoogleDagi.ps1` (toolchain, hash-gated build, extension identity, native host registration). |
 | `tests/js/` | Node contract test (Rust frames into `background.js`) and Playwright fixture tests for `content.js`. |
 | `.factory/` | Durable project state: vision, roadmap, assumptions, infra requests, reuse ledger, holdout scenarios. |
@@ -41,11 +42,19 @@ node tools/ci/check-consistency.mjs /tmp/defaults.json
 DF_FRAMES=/tmp/frames.json node --test tests/js/background.test.mjs
 cargo build -q --locked -p dagi-api --example api_dispatch
 DF_API_DISPATCH=target/debug/examples/api_dispatch node --test tests/js/api-adapter.test.mjs
+node --test tests/js/cdp_shim.test.mjs
 ```
 
 ```bash
 (cd tests/js && npm ci && npx playwright install chromium)
 node --test tests/js/content.playwright.test.mjs
+```
+
+The attach bridge against real Chromium (about 75 s; CI job `attach`):
+
+```bash
+DF_CHROME="$(cd tests/js && node -e "console.log(require('playwright').chromium.executablePath())")" \
+  cargo test --locked -p dagi-cockpit cdp_attach -- --nocapture
 ```
 
 ```bash
@@ -84,8 +93,10 @@ comes from `rust-toolchain.toml`; do not override it.
    Do not raise it.
 5. **Never call `input.click()` on a file input** in `content.js` (it opens the OS picker). Use the
    `DataTransfer` paths that already exist.
-6. **Loopback only.** IPC binds `127.0.0.1`, never `0.0.0.0`. The extension's host permissions stay
-   limited to `google.com`.
+6. **Loopback only.** IPC binds `127.0.0.1`, never `0.0.0.0`. The attach bridge connects only to a
+   `ws://` loopback address and only to tabs it created; it never sends `Runtime.enable` and never
+   uses bindings (automation fingerprints in the user's own profile). The extension's host
+   permissions stay limited to `google.com`.
 7. **No new dependency unless it is permissively licensed** (see `deny.toml`), from crates.io or
    npm, and recorded in `.factory/REUSE_LEDGER.json` with its version and the reason.
 8. **No `unsafe`** (`unsafe_code = "forbid"` workspace-wide). No `TODO`, `FIXME`, placeholder

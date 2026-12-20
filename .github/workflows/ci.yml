@@ -47,7 +47,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - run: node --check extension/background.js && node --check extension/content.js
+      - run: node --check extension/background.js && node --check extension/content.js && node --check extension/cdp_shim.js
       - name: Emit Rust-side fixtures
         run: |
           mkdir -p "$RUNNER_TEMP/ws/.factory"
@@ -55,6 +55,7 @@ jobs:
           cargo run -q --locked -p dagi-core --example dump_defaults > "$RUNNER_TEMP/defaults.json"
       - run: node tools/ci/check-consistency.mjs "$RUNNER_TEMP/defaults.json"
       - run: DF_FRAMES="$RUNNER_TEMP/frames.json" node --test tests/js/background.test.mjs
+      - run: node --test tests/js/cdp_shim.test.mjs
       - name: API adapter end to end (recorded-response mock servers, no key)
         run: |
           cargo build -q --locked -p dagi-api --example api_dispatch
@@ -76,6 +77,33 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: tests/js
       - run: node --test tests/js/content.playwright.test.mjs
+
+  attach:
+    name: attach (cockpit drives real Chromium over the DevTools protocol)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System libraries for gpui (link step)
+        run: sudo apt-get update -q && sudo apt-get install -y -q libxkbcommon-dev libxkbcommon-x11-dev
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: attach
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/js/package-lock.json
+      - run: npm ci
+        working-directory: tests/js
+      - run: npx playwright install --with-deps chromium
+        working-directory: tests/js
+      - name: Boot, dispatch and tab repair against Chromium (DevToolsActivePort attach)
+        run: |
+          DF_CHROME="$(cd tests/js && node -e "console.log(require('playwright').chromium.executablePath())")"
+          export DF_CHROME
+          cargo test --locked -p dagi-cockpit cdp_attach -- --nocapture
 
   windows:
     name: windows (cockpit check, bootstrap AST + analyzer + tests)
@@ -146,7 +174,7 @@ jobs:
     # The single required status check. Rename or add jobs freely; only this name is in the ruleset.
     name: ci-gate
     if: always()
-    needs: [rust, contract, browser, windows, hygiene, spec-guard]
+    needs: [rust, contract, browser, attach, windows, hygiene, spec-guard]
     runs-on: ubuntu-24.04
     steps:
       - name: All required jobs succeeded (spec-guard may be skipped outside PRs)

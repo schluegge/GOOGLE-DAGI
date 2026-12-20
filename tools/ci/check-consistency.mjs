@@ -11,6 +11,9 @@ const check = (ok, msg) => { if (!ok) failures.push(msg); };
 
 const background = read("extension/background.js");
 const content = read("extension/content.js");
+const shim = read("extension/cdp_shim.js");
+const cdpBridge = read("cockpit/src/cdp_bridge.rs");
+const cdpCore = read("crates/dagi-core/src/cdp.rs");
 const installer = read("bootstrap/Install-GoogleDagi.ps1");
 const manifest = JSON.parse(read("extension/manifest.json"));
 const cargo = read("Cargo.toml");
@@ -52,10 +55,20 @@ if (!defaultsPath) {
 
 // 5. No swallowed errors in the extension: every catch must log or handle (see noteIgnored).
 const emptyCatch = /catch\s*\(\s*\(?\s*\w*\s*\)?\s*=>\s*\{\s*\}\s*\)|catch\s*(\(\s*\w+\s*\))?\s*\{\s*\}/;
-for (const [name, src] of [["background.js", background], ["content.js", content]]) {
+for (const [name, src] of [["background.js", background], ["content.js", content], ["cdp_shim.js", shim]]) {
   const hit = src.split("\n").findIndex((line) => emptyCatch.test(line));
   check(hit === -1, `empty catch in extension/${name}:${hit + 1}`);
 }
+
+// 6. The attach bridge never enables Runtime and never installs bindings: both are automation
+//    fingerprints, and the bridge runs in the user's own Google profile (AGENTS.md invariant 6).
+for (const [name, src] of [["cockpit/src/cdp_bridge.rs", cdpBridge], ["crates/dagi-core/src/cdp.rs", cdpCore]]) {
+  for (const method of ["Runtime.enable", "Runtime.addBinding", "Runtime.runIfWaitingForDebugger"]) {
+    check(!src.includes(`"${method}"`), `${name} sends ${method}`);
+  }
+}
+// The page script must reach content.js through the shim, not through bindings.
+check(!shim.includes("__dfPost"), "cdp_shim.js uses a binding");
 
 if (failures.length) {
   console.error("Consistency check FAILED:\n- " + failures.join("\n- "));

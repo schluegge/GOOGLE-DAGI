@@ -1,6 +1,9 @@
 # Wire protocol
 
-There are three hops. Every message is a JSON object with a `type` field.
+Two bridges carry the same messages; only one drives Chrome at a time. **Attach (E3, primary):**
+the cockpit talks to your own Chrome over the DevTools protocol, see "CDP attach bridge" below.
+**Extension (fallback until E3b):** three hops, drawn here. Every message is a JSON object with a
+`type` field.
 
 ```
 cockpit (GPUI) ──TCP 127.0.0.1, newline JSON──► dagi-cockpit --native-host (proxy)
@@ -95,7 +98,7 @@ The cockpit runs `dagi_core::swarm_ext::lifecycle::decide` on every bridge event
 
 | Phase | Meaning | Next action |
 |---|---|---|
-| `offline` | No extension connected | none |
+| `offline` | No bridge connected (attach or extension) | none; the status names the missing one-time step |
 | `human-gate` | A captcha or unusual-traffic page | re-probe every 15 s; no priming, no dispatch |
 | `auth-required` | Chrome is signed out of Google | re-probe every 15 s; no priming, no dispatch |
 | `calibrating` | Auth probe or recon outstanding | `AUTH_PROBE`, then `RECON_REQUEST` to the utility tab |
@@ -107,3 +110,48 @@ The cockpit runs `dagi_core::swarm_ext::lifecycle::decide` on every bridge event
 Timeouts: auth 30 s (two unanswered probes: boot continues with auth unknown), recon 30 s (three
 unanswered: continue with recorded capabilities), provisioning 180 s, priming 90 s. A notebook
 that fails to sync 3 times is skipped for the session; its tabs prime without it.
+
+## CDP attach bridge (E3)
+
+`cockpit/src/cdp_bridge.rs` replaces hops 1 and 2 and `background.js`. The cockpit consumes the
+same `outbound_frames` / `outbound_queue` and produces the same inbound messages, so everything
+above (and the lifecycle) is unchanged.
+
+```
+cockpit ──WebSocket ws://127.0.0.1:<port>/devtools/browser/<id> (CDP)──► your Chrome
+          │ Target.createTarget / attachToTarget {flatten}: only tabs the cockpit created
+          ▼
+   tab: isolated world "dagi" = cdp_shim.js + content.js (document start, after DOMContentLoaded)
+```
+
+- **Discovery.** `<user-data-dir>/DevToolsActivePort`: line 1 the port, line 2
+  `/devtools/browser/<id>` (`cdp::parse_active_port`). Default user-data dir:
+  `%LOCALAPPDATA%\Google\Chrome\User Data` (Windows), `~/.config/google-chrome` (Linux),
+  `~/Library/Application Support/Google/Chrome` (macOS); override with
+  `--chrome-user-data-dir=<path>`. Only `ws://` on a loopback host is accepted.
+- **Per tab:** `Target.createTarget {url: about:blank}` → `Target.attachToTarget {flatten: true}`
+  → `Page.enable` → `Page.addScriptToEvaluateOnNewDocument {worldName: "dagi", source: shim +
+  content.js}` → `Page.navigate` to AI Mode. `Runtime.enable` is never sent.
+- **Cockpit → tab:** `Runtime.evaluate {contextId: <dagi world>, expression:
+  "globalThis.__dfDeliver(<msg>)", awaitPromise, returnByValue}`. The shim calls content.js's
+  `chrome.runtime.onMessage` listeners and resolves with what `sendResponse` was given (used by
+  `NEW_THREAD`).
+- **Tab → cockpit (polled):** every 150 ms per tab, `Runtime.evaluate "__dfPump()"` in the dagi
+  world returns `{doc, ready, msgs: [json…]}`. `doc` is a random id per document: a new id means
+  a page load (used to resume a provisioning job, max 3 times). `ready` turns true once
+  content.js runs. Each pump also runs one capture check (`__dfTick`). Only messages with
+  `source: "aimode_content"` and a string `type` are accepted. The world's context id comes from
+  `Page.createIsolatedWorld {frameId: <targetId>, worldName: "dagi"}`, which returns the world
+  the document-start script already runs in.
+- **Attachments.** `ATTACH_*` frames are reassembled in the cockpit (`cdp::Stager`, SHA-256 and
+  size checked) and handed to content.js inside `DISPATCH_PROMPT.attachments` /
+  `PROVISION_NOTEBOOK.files` as `{name, mime, size, chunks: [base64]}`. `ATTACH_STAGED` is still
+  reported.
+- **Closed tab.** `Target.detachedFromTarget` for a role tab becomes `TAB_CLOSED {role}`; for the
+  utility tab during provisioning, `NOTEBOOK_PROVISIONED {ok: false, step: "utility-tab-closed"}`.
+- **Connect.** A synthetic `BRIDGE_HANDSHAKE {roles: []}` starts the lifecycle; tabs an earlier
+  run created (`.factory/cdp_targets.json`) are closed first.
+- **Ownership.** `SharedBus.bridge_owner` is `Native` or `Cdp`. While Chrome can be attached
+  (`cdp_wanted`), an authenticated extension connection is parked: nothing is read from it or
+  written to it until it may claim. Attach reconnects with back-off (2 s doubling, cap 60 s);
+  after 3 failed attempts in a row the extension may take over.

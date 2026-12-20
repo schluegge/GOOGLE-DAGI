@@ -232,7 +232,6 @@ function Sync-SourceClone {
         $Parent = Split-Path -Path $SourceDir -Parent
         if (-not (Test-Path -LiteralPath $Parent)) { New-Item -ItemType Directory -Path $Parent -Force | Out-Null }
         Write-Host "[source] Cloning $RepoUrl into $SourceDir" -ForegroundColor Cyan
-        Write-Host '         A private repository opens a GitHub sign-in window the first time.' -ForegroundColor Cyan
         $null = Invoke-NativeChecked -FilePath 'git' -Arguments @('clone', $RepoUrl, $SourceDir) -WorkingDirectory $Parent
     }
     if (-not (Test-RepoRoot -Path $SourceDir)) { throw "$SourceDir does not contain the GOOGLE-DAGI files after clone or update." }

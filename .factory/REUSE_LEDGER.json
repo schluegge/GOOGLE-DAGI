@@ -299,5 +299,45 @@
       "fact": "--autoConnect reads <user-data-dir>/DevToolsActivePort (line 1 port, line 2 /devtools/browser/<id>) and connects to ws://127.0.0.1:<port><path>; Chrome 144+ writes the file once chrome://inspect/#remote-debugging is enabled and asks the user to allow each client",
       "verified": "npm tarball out/Default/gen/src/BrowserManager.js around L440-470, read 2026-12-20"
     }
+  },
+  "release_tooling": {
+    "cargo-dist": {
+      "version": "0.33.1",
+      "license": "MIT OR Apache-2.0",
+      "released": "2026-10-21",
+      "reason": "Builds the Windows MSI and zip and publishes GitHub Releases from a generated workflow; replaces a hand-written release pipeline",
+      "verified": "release binary from github.com/axodotdev/cargo-dist/releases/download/v0.33.1; `dist generate` and `dist plan` run locally 2026-12-20",
+      "facts": [
+        "github-action-commits pins actions to SHAs (since 0.29.0)",
+        "dispatch-releases=true makes release.yml a workflow_dispatch with a tag input",
+        "MSI uses WiX v3 only (WiX v4 unsupported); allow-dirty=[\"msi\"] keeps a hand-edited main.wxs",
+        "needs [profile.dist] in Cargo.toml",
+        "install-updater (axoupdater) needs the receipt written by dist's shell/PowerShell installers, so it does not update MSI installs"
+      ],
+      "sources": [
+        "https://axodotdev.github.io/cargo-dist/book/installers/msi.html",
+        "https://axodotdev.github.io/cargo-dist/book/ci/customizing.html",
+        "https://github.com/axodotdev/cargo-dist/releases"
+      ]
+    },
+    "wix-toolset": {
+      "version": "3.14.1.8722",
+      "license": "MS-RL",
+      "reason": "MSI compiler used by dist; build-time only, not shipped",
+      "verified": "preinstalled on GitHub windows-2025 and windows-2022 images per actions/runner-images Windows2025-Readme.md (2026-12-20)"
+    },
+    "github-actions-release": {
+      "actions/checkout": "v6.1.0 d23441a48e516b6c34aea4fa41551a30e30af803",
+      "actions/upload-artifact": "v7.0.2 cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+      "actions/download-artifact": "v8.0.2 9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "swatinem/rust-cache": "v2.9.3 d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+      "verified": "git ls-remote --tags 2026-12-20; the majors match what dist 0.33.1's template expects. The generated file cannot carry '# tag' comments, so the tags are recorded here"
+    },
+    "signpath-foundation": {
+      "cost": "free for OSI-licensed open source",
+      "status": "not applied",
+      "requirements": "OSI license, CI-built binaries, MFA for all members, code signing policy on the project page, manual approval per release, product name/version metadata, user-respecting behaviour; approval at SignPath's discretion",
+      "source": "https://signpath.org/terms (read 2026-12-20)"
+    }
   }
 }

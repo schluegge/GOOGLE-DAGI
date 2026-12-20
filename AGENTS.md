@@ -21,6 +21,7 @@ gates, the holdout scenarios and the reviewer verdict.
 | `cockpit/` | GPUI desktop app (`dagi-cockpit`): scheduler, SQLite journal, CDP attach bridge (`cdp_bridge.rs`), IPC hub on `127.0.0.1`, native-messaging proxy. |
 | `extension/` | `content.js` (DOM automation, used by both bridges), `cdp_shim.js` (its `chrome.runtime` under the attach bridge, embedded in the cockpit), and the fallback MV3 `background.js`. |
 | `bootstrap/` | Windows: `Get-GoogleDagi.ps1` (git + clone/update, then installs) and `Install-GoogleDagi.ps1` (toolchain, hash-gated build, extension identity, native host registration). |
+| `dist-workspace.toml`, `cockpit/wix/` | Release config for dist (generates `.github/workflows/release.yml`) and the per-user MSI definition. |
 | `tests/js/` | Node contract test (Rust frames into `background.js`) and Playwright fixture tests for `content.js`. |
 | `.factory/` | Durable project state: vision, roadmap, assumptions, infra requests, reuse ledger, holdout scenarios. |
 | `tools/ci/` | Gates used by CI and by you locally. |
@@ -121,6 +122,9 @@ comes from `rust-toolchain.toml`; do not override it.
 4. `ci-gate` is the single required check. `automerge.yml` turns on squash auto-merge for `claude/`
    and Dependabot branches unless the PR is labelled `spec-change` or `needs-human`.
 5. After merge, update `.factory/ROADMAP.json` if a milestone moved.
+6. Releasing is a version bump: a merged change to `[workspace.package] version` (with the
+   manifest version) starts `release.yml`, which builds the Windows MSI and publishes a GitHub
+   Release. Do not hand-edit `release.yml`; see `docs/RELEASES.md`.
 
 ## 5. Definition of done
 

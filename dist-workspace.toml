@@ -1,0 +1,33 @@
+[workspace]
+members = ["cargo:."]
+
+# 'dist' (formerly cargo-dist) builds the Windows installer and publishes GitHub Releases.
+# Regenerate .github/workflows/release.yml with `dist generate` after editing this file;
+# CI runs `dist plan`, which fails when the workflow and this config disagree.
+[dist]
+cargo-dist-version = "0.33.1"
+ci = "github"
+# MSI from the WiX v3 toolset preinstalled on GitHub's windows-2022/2025 images.
+installers = ["msi"]
+targets = ["x86_64-pc-windows-msvc"]
+windows-archive = ".zip"
+# The fallback extension travels in the zip next to the cockpit (the MSI installs it too).
+include = ["extension/"]
+# main.wxs adds a Start menu shortcut, a workspace folder and the extension files.
+allow-dirty = ["msi"]
+# Releases start from the auto-tag workflow (or by hand: Actions > Release > Run workflow).
+dispatch-releases = true
+# PRs build the installer and attach it to the run, so it is tested before any release.
+pr-run-mode = "upload"
+github-build-setup = "../build-setup.yml"
+
+[dist.github-custom-runners]
+x86_64-pc-windows-msvc = "windows-2025"
+global = "ubuntu-24.04"
+
+# AGENTS.md invariant 11: every action pinned to a full commit SHA.
+[dist.github-action-commits]
+"actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803"
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+"swatinem/rust-cache" = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
